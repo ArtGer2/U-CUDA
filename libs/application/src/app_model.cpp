@@ -284,30 +284,42 @@ void AppModel::propagate_to_sessions(bool sync_circuit) {
                 phase.ic_sets[i].values.swap(values);
             }
             if (!step_h.empty()) phase.step_h = step_h;
-            if (!circuit_t_stop.empty()) {
+            phase.include_tstop = !circuit_t_stop.empty();
+            if (phase.include_tstop) {
                 phase.sim_time = circuit_t_stop;
                 phase.skip_time = "0";
             }
             if (previous_vars != phase.vars) {
                 // KiCad может изменить порядок карточек без изменения самой схемы.
                 // Привязка осей по имени сохраняет выбранные окна и проекции.
-                auto remap = [&](int index, int fallback) {
-                    if (index >= 0 && index < (int)previous_vars.size()) {
-                        const auto it = std::find(phase.vars.begin(), phase.vars.end(), previous_vars[index]);
-                        if (it != phase.vars.end()) return (int)(it - phase.vars.begin());
-                    }
-                    return fallback;
+                const int before = (int)previous_vars.size(), after = (int)phase.vars.size();
+                std::map<std::string, int> indices;
+                for (int i = 0; i < after; ++i) indices.emplace(phase.vars[i], i);
+                std::vector<int> mapped(before, -1);
+                for (int i = 0; i < before; ++i) {
+                    const auto it = indices.find(previous_vars[i]);
+                    if (it != indices.end()) mapped[i] = it->second;
+                }
+                auto remap = [&](int i, int fallback) {
+                    return i >= 0 && i < before && mapped[i] >= 0 ? mapped[i] : fallback;
                 };
                 for (auto& p : phase.projections) {
-                    p.axis_x = remap(p.axis_x, 0);
-                    p.axis_y = remap(p.axis_y, phase.vars.size() > 1 ? 1 : 0);
-                    p.axis_z = remap(p.axis_z, phase.vars.size() > 2 ? 2 : 0);
+                    // Feature/Continuation and Time domain use a final slot for the combined signal.
+                    const bool combo_axis = p.type == ProjType::FeatureDiagram || p.type == ProjType::ContinuationDiagram;
+                    const bool combo = before >= 2 && after >= 2 && p.axis_x == before && combo_axis;
+                    p.axis_x = combo ? after : remap(p.axis_x, 0);
+                    p.axis_y = remap(p.axis_y, after > 1 ? 1 : 0);
+                    p.axis_z = remap(p.axis_z, after > 2 ? 2 : 0);
                     p.rqa_var = remap(p.rqa_var, 0);
-                    std::vector<bool> show(phase.vars.size(), false);
-                    for (int i = 0; i < (int)p.show_var.size(); ++i) {
-                        const int j = remap(i, -1);
-                        if (j >= 0) show[j] = p.show_var[i];
-                    }
+                    std::vector<bool> show(after, p.show_var.empty());
+                    for (int i = 0; i < before && i < (int)p.show_var.size(); ++i)
+                        if (mapped[i] >= 0) show[mapped[i]] = p.show_var[i];
+                    if (after >= 2 && p.show_var.size() > previous_vars.size())
+                        show.push_back(p.show_var[before]);
+                    // If all selected nodes disappeared, keep a visible trace.
+                    if (after && std::find(show.begin(), show.end(), true) == show.end() &&
+                        std::find(p.show_var.begin(), p.show_var.end(), true) != p.show_var.end())
+                        show.front() = true;
                     p.show_var.swap(show);
                     p.fit_pending = true;
                 }

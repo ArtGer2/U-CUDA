@@ -120,21 +120,20 @@ void sources() {
             ut::approx(v[m.idx("vc_c1")], ref, 2e-5, "Rosenbrock periodic RC");
         }
         PhaseAnalysisSession phase;
+        SystemRecord rec;
+        rec.is_dae = true;
+        rec.step_h = m.r.step_h;
+        rec.circuit_t_stop = m.r.t_stop;
+        rec.param_values = m.r.param_values;
+        phase.load_from_record(rec, m.sys.vars, m.sys.params);
         phase.sys = m.sys;
-        phase.vars = m.sys.vars;
-        phase.params = m.sys.params;
-        for (const auto& kv : m.r.param_values) phase.param_values[kv.first] = kv.second;
-        phase.ic_sets.resize(1);
         phase.use_gpu = false;
         phase.scheme = "DAE Rodas4";
         phase.adaptive.enabled = true;
         phase.adaptive.hmax = "1e-5";
-        phase.step_h = "1e-5";
-        phase.sim_time = "0.0041"; // sample 400 is t = 4 ms
-        phase.skip_time = "0";
         phase.recompute();
-        ut::require(phase.result.ok && phase.result.trajectories.at(0).size() > 400, "adaptive RC sample unavailable: " + phase.result.error);
-        ut::approx(phase.result.trajectories.at(0).at(400).at(m.idx("vc_c1")), ref, 2e-5, "adaptive pulse");
+        ut::require(phase.result.ok && phase.result.trajectories.at(0).size() == 401, "adaptive RC sample unavailable: " + phase.result.error);
+        ut::approx(phase.result.trajectories.at(0).back().at(m.idx("vc_c1")), ref, 2e-5, "adaptive pulse at .tran TSTOP");
         ut::require(m.r.plain_text.find("floor(") != std::string::npos, "PULSE uses periodic phase");
     }
     {   // PWL тока в R || C; I течёт из 0 через источник в out
@@ -843,6 +842,13 @@ static void circuit_regressions() {
     ut::require(!spice_import("* test\nV1 x 0 PULSE(0 1 0 1u 1u 1m 2m 1.5)\nC1 x 0 1u\n" + tran, {}, bad, &err)
                 && err.find("NP") != std::string::npos, "noninteger NP not diagnosed");
 
+    for (const char* invalid : { ".tran 0 1m", ".tran -1u 1m", ".tran 1u 0", ".tran 1u 1e350",
+                                 ".tran 1u 1m UIC\n.tran 1u 2m", ".ic V(x)=", ".ic V(x)=1e350",
+                                 "V2 x 0 PULSE(0 1 1m 1e350 1u 1m 2m)" }) {
+        ut::require(!spice_import(src + "R1 in x 1k\nC1 x 0 1u\n" + invalid + "\n", {}, bad, &err),
+                    std::string("invalid transient accepted: ") + invalid);
+    }
+
     const auto dir = ut::fixture_library();
     const auto path = dir / "reload.cir";
     const auto part = dir / "component.inc";
@@ -855,6 +861,18 @@ static void circuit_regressions() {
         ut::require(ok, "editor import: " + err);
         return parse_num(editor.init_conditions.at("vc_c1"), -1);
     };
+    std::ofstream(dir / "outer.inc") << ".include timing.inc\n";
+    std::ofstream(dir / "timing.inc") << ".ic V(x)=2\n.tran 2u 4m UIC\n";
+    std::ofstream(part) << "R1 a b {rval}\n";
+    std::ofstream(path) << src << ".subckt block a b params: rval=1k\n.include component.inc\n.ends\n"
+                                "X1 in x block\nC1 x 0 1u\n.include outer.inc\n";
+    ut::require(read() == 2 && parse_num(editor.step_h, 0) == 2e-6 && parse_num(editor.circuit_t_stop, 0) == .004,
+                "nested include lost .tran UIC or .ic");
+    auto restored = std::make_unique<SystemEditor>(nullptr);
+    restored->from_record(editor.to_record());
+    ut::require(!restored->poll_circuit_files(), "Watch must establish a baseline on restore");
+    std::filesystem::remove(part);
+    ut::require(restored->poll_circuit_files(), "Watch missed deletion of an include inside a subcircuit");
     std::ofstream(path) << src << "R1 in x 1k\nC1 x 0 1u IC=0\n.tran 1u 1m\n";
     ut::require(std::abs(read() - 5) < 1e-10, "IC= without UIC must start at the DC operating point");
     std::ofstream(path) << src << "R1 in x 1k\nC1 x 0 1u IC=0\n.ic V(x)=3\n.tran 1u 1m\n";
@@ -887,18 +905,50 @@ static void circuit_regressions() {
     const auto projection_id = phase.projections.front().runtime_id;
     std::swap(phase.vars.front(), phase.vars.back());
     phase.projections.front().axis_x = (int)phase.vars.size() - 1;
+    phase.vars.push_back("removed_node");
+    for (auto type : { ProjType::FeatureDiagram, ProjType::ContinuationDiagram }) {
+        phase.add_projection();
+        auto& pr = phase.projections.back();
+        pr.type = type;
+        pr.axis_x = (int)phase.vars.size(); // combined signal
+        pr.show_var.assign(phase.vars.size() + 1, false);
+        pr.show_var.back() = true;
+    }
+    phase.add_projection();
+    phase.projections.back().show_var.assign(phase.vars.size(), false);
+    phase.projections.back().show_var.back() = true; // only the removed node was visible
     model->propagate_to_sessions(true);
+    for (size_t i : {1u, 2u}) {
+        const auto& pr = phase.projections.at(i);
+        ut::require(pr.axis_x == (int)phase.vars.size() && pr.show_var.size() == phase.vars.size() + 1 &&
+                    pr.show_var.back() && !pr.show_var.front(), "combined signal lost after reimport");
+    }
+    ut::require(phase.projections.back().show_var.front(), "no visible variable after removing the selected node");
     ut::require(phase.projections.front().runtime_id == projection_id &&
                 phase.vars.at(phase.projections.front().axis_x) == first_var, "preserve projection across netlist reorder");
     ut::require(parse_num(phase.param_values.at("r1"), 0) == 2000 &&
                 parse_num(phase.ic_sets[0].values.at("vc_c1"), 0) == 2 && phase.ic_sets[1].values.at("vc_c1") == "7" &&
                 parse_num(phase.step_h, 0) == 2e-6 && parse_num(phase.sim_time, 0) == 0.004 &&
                 phase.skip_time == "0", "stale Phase after reimport");
+    phase.use_gpu = false;
+    phase.scheme = "DAE Radau IIA (5)";
+    phase.step_h = "0.0001";
+    for (const auto& stop : {"0.0001", "0.0003", "0.00035"}) {
+        phase.sim_time = stop;
+        phase.recompute();
+        const size_t expected = phase.sim_time == phase.step_h ? 2 : 4;
+        ut::require(phase.result.ok && phase.result.trajectories.at(0).size() == expected,
+                    std::string("fixed Phase grid at ") + stop + ": " + phase.result.error);
+    }
+    phase.step_h = "1e-15";
+    phase.recompute();
+    ut::require(!phase.result.ok && phase.result.error.find("too many steps") != std::string::npos,
+                "oversized transient grid must be rejected before allocation");
     auto legacy = saved;
     legacy.circuit_t_stop.clear();
     auto old = lib.load(lib.save(legacy));
     phase.load_from_record(old, model->known_vars, model->known_params);
-    ut::require(phase.sim_time == "50" && phase.skip_time == "10", "legacy timing");
+    ut::require(!phase.include_tstop && phase.sim_time == "50" && phase.skip_time == "10", "legacy timing");
     std::printf("  circuit regressions: RC, scopes, PULSE, Watch, storage and Phase passed\n");
 }
 
@@ -956,6 +1006,7 @@ static void physical_circuits() {
     for (const char* body : { "A1 %vd(a 0) %id(a 0) p\n.model p pwl(x_array=[0 0] y_array=[1 2])",
                               "V1 a 0 TRNOISE(1 1u 1 0.2)", "V1 a 0 TRRANDOM(1 0 0 2)",
                               "A1 [a b] x u\n.model u d_and", "M1 a b 0 p\n.model p VDMOS KSUBTHRES=0",
+                              "A1 %vd(a 0) %id(a 0) p\n.model p pwl(x_array=[0 1] y_array=[0 1] input_domain=1e350)",
                               "Q1 a b 0 q\n.model q NPN(TF=-1n)" }) {
         SpiceImportResult result;
         std::string err;
@@ -973,6 +1024,11 @@ static void review_circuits() {
         "X1 x 0 outer sat=2p\n.subckt outer a b params: sat=1p\n.model md D(IS={sat})\n"
         ".subckt inner a b params: sat=3p\nD1 a b md\n.ends\nX2 a b inner\n.ends\n");
     ut::approx(-nested.X[nested.idx("i_v1")], 2e-12*std::expm1(.1/kVt) + .1*kDeviceGmin, 1e-14, "lexical diode model");
+
+    const auto table = operating_point("* nested table\nV1 x 0 1\nX1 x out wrap scale=2m\nR1 out 0 1k\nC1 out 0 1n\n"
+        ".subckt wrap x y params: scale=1m\n.model tbl pwl(x_array=[0 1] y_array=[0 {scale}])\n"
+        ".subckt inner a b params: scale=9m\nA1 %vd(a 0) %id(b 0) tbl\n.ends\nX2 x y inner\n.ends\n");
+    ut::approx(table.X[table.idx("v_out")], -2., 1e-10, "PWL model must use declaring scope (ngspice 47)");
 
     // ngspice 47 uses signed Vds in channel-length modulation.
     for (const char* sign : {"", "-"}) {

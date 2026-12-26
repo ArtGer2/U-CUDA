@@ -378,9 +378,11 @@ struct Deck {
     std::set<std::string>* dependencies = nullptr;  // shared by all included decks
     int include_depth = 0;
 
-    void load(const std::string& text, bool title_line) {
+    void load(const std::string& text, bool title_line, Subckt* enclosing = nullptr) {
         std::vector<Card> cards = read_cards(text, title_line, title_line ? &title : nullptr);
         std::vector<Subckt*> open;
+        if (enclosing) open.push_back(enclosing);
+        const size_t initial_depth = open.size();
         bool control = false;
         for (Card& c : cards) {
             if (c.tok.empty()) continue;
@@ -410,12 +412,12 @@ struct Deck {
                 continue;
             }
             if (k == ".ends") {
-                if (open.empty()) fail("line " + std::to_string(c.line) + ": .ends without .subckt");
+                if (open.size() == initial_depth) fail("line " + std::to_string(c.line) + ": .ends without .subckt");
                 open.pop_back();
                 continue;
             }
             if (!open.empty()) {
-                if (k == ".model") {
+                if (k == ".model" || k == ".include" || k == ".inc" || k == ".lib") {
                     directive(c, k, open.back());
                 }
                 else open.back()->cards.push_back(c);
@@ -424,7 +426,7 @@ struct Deck {
             if (k[0] == '.') { directive(c, k); continue; }
             top.push_back(c);
         }
-        if (!open.empty()) fail(".subckt " + open.back()->name + " has no .ends");
+        if (open.size() != initial_depth) fail(".subckt " + open.back()->name + " has no .ends");
     }
 
     void directive(const Card& c, const std::string& k, Subckt* local = nullptr) {
@@ -441,8 +443,11 @@ struct Deck {
             if (global.v["temp"] != 27.) ignored.insert(".temp for built-in semiconductor models (fixed at 27 C)");
         } else if (k == ".tran") {
             if (t.size() < 3) fail(at + ".tran needs TSTEP TSTOP");
+            if (tstep > 0) fail(at + "multiple .tran analyses are not supported");
             tstep = eval_value(t[1], global);
             tstop = eval_value(t[2], global);
+            if (!(tstep > 0 && tstop > 0 && std::isfinite(tstep) && std::isfinite(tstop)))
+                fail(at + ".tran TSTEP and TSTOP must be finite and positive");
             for (size_t i = 3; i < t.size(); ++i) {
                 if (lower(t[i]) == "uic") uic = true;
                 else if (i == 3) has_tstart = true;
@@ -450,9 +455,12 @@ struct Deck {
                 else ignored.insert(".tran " + t[i]);
             }
         } else if (k == ".ic") {
+            if (t.size() < 5 || (t.size() - 1) % 4) fail(at + ".ic expects V(node)=value");
             for (size_t i = 1; i + 3 < t.size(); i += 4) {
                 if (lower(t[i]) != "v" || t[i + 2] != "=") fail(at + ".ic expects V(node)=value");
-                ic_nodes.push_back({ t[i + 1], eval_value(t[i + 3], global) });
+                const double value = eval_value(t[i + 3], global);
+                if (!std::isfinite(value)) fail(at + "nonfinite .ic voltage");
+                ic_nodes.push_back({ t[i + 1], value });
             }
         } else if (k == ".model") {
             if (t.size() < 3) fail(at + ".model needs a name and a type");
@@ -482,16 +490,12 @@ struct Deck {
             if (++include_depth > 16) fail(at + ".include nested too deep");
             std::stringstream ss;
             ss << f.rdbuf();
-            Deck sub;
-            sub.base_dir = p.parent_path().u8string();
-            sub.include_depth = include_depth;
-            sub.global.v = global.v;
-            sub.dependencies = dependencies;
-            sub.load(ss.str(), false);
-            for (auto& kv : sub.subckts) subckts[kv.first] = kv.second;
-            for (auto& kv : sub.models) models[kv.first] = kv.second;
-            for (auto& kv : sub.global.v) global.v[kv.first] = kv.second;
-            for (const Card& e : sub.top) top.push_back(e);
+            // Parse in place so .tran, .ic, diagnostics and the enclosing
+            // subcircuit have the same scope as at the inclusion site.
+            const auto previous_dir = base_dir;
+            base_dir = p.parent_path().u8string();
+            load(ss.str(), false, local);
+            base_dir = previous_dir;
             --include_depth;
         } else if (k == ".title") {
             title = c.text.size() > 6 ? c.text.substr(7) : std::string();
@@ -976,6 +980,8 @@ struct Builder {
         auto arg = [&](size_t k, double def) { return k < a.size() ? a[k] : def; };
         const double tstep = deck.tstep, tstop = deck.tstop;
         auto clamp = [](const std::string& u) { return "min(max(" + u + ", 0), 1)"; };
+        if (!std::isfinite(dc) || std::any_of(a.begin(), a.end(), [](double v) { return !std::isfinite(v); }))
+            fail(at + "nonfinite source parameter");
         if (kind.empty()) return param(name, dc);
         if (kind == "trnoise" || kind == "trrandom") {
             if (std::numeric_limits<numb>::digits < 48)
@@ -1403,7 +1409,7 @@ struct Builder {
         const auto fraction = lower(pd(m.raw, "fraction", "true"));
         if (fraction != "true" && fraction != "false") fail(at + "invalid PWL fraction");
         const double domain = eval_value(pd(m.raw, "input_domain", "0.01"), scope);
-        if (!(domain >= 0)) fail(at + "negative PWL input_domain");
+        if (!std::isfinite(domain) || domain < 0) fail(at + "invalid PWL input_domain");
         auto slope = [&](size_t i) {
             if (!(x[i+1] > x[i])) fail(at + "PWL x_array must increase");
             return (y[i+1] - y[i]) / (x[i+1] - x[i]);
@@ -1895,13 +1901,14 @@ struct Builder {
             fail(at + "MESFET is not supported yet");
         case 'a': {
             need(4);
-            const auto* m = find_model(t.back(), c);
+            const Ctx* owner = &c;
+            const auto* m = find_model(t.back(), c, &owner);
             if (m && m->type == "pwl") {
                 if (t.size() != 8 || lower(t[1]) != "%vd" || lower(t[4]) != "%id")
                     fail(at + "XSPICE PWL requires %vd(in+ in-) %id(out+ out-)");
                 const int ip = node_of(t[2], c), im = node_of(t[3], c);
                 const int op = node_of(t[5], c), om = node_of(t[6], c);
-                current(op, om, pwl_port(*m, c, vdiff(ip, im), at));
+                current(op, om, pwl_port(*m, *owner, vdiff(ip, im), at));
                 if ((op == ip && om == im) || (op == im && om == ip)) conduct(op, om);
                 ++n_b;
                 break;

@@ -1,4 +1,6 @@
 ﻿#include "session_internal.h"
+#include <cmath>
+#include <limits>
 #include "ucuda/cuda/rqa.h"
 using namespace ucuda::analysis_detail;
 
@@ -35,9 +37,9 @@ void PhaseAnalysisSession::load_from_record(const SystemRecord& r,
     symmetry_s = r.symmetry_s.empty() ? "0.5" : r.symmetry_s;
     cd_fp_iters = r.cd_fp_iters.empty() ? std::string("4") : r.cd_fp_iters;
     newton = newton_from_record(r);
-    const bool transient = r.is_dae && !r.circuit_t_stop.empty();
-    sim_time = transient ? r.circuit_t_stop : "50";
-    skip_time = transient ? "0" : "10";
+    include_tstop = r.is_dae && !r.circuit_t_stop.empty();
+    sim_time = include_tstop ? r.circuit_t_stop : "50";
+    skip_time = include_tstop ? "0" : "10";
 
     param_values.clear();
     for (const auto& p : params) {
@@ -358,12 +360,25 @@ static AnalysisResult compute_phase_portrait_unchecked(const PhaseRunInputs& in)
     int dim = (int)in.vars.size();
     if (dim < 1) { result.error = "no variables"; return result; }
     double h = parse_val(in.step_h, 0.01);
-    if (h <= 0) { result.error = "step h must be > 0"; return result; }
+    if (!std::isfinite(h) || h <= 0) { result.error = "step h must be finite and > 0"; return result; }
     double tsim = parse_val(in.sim_time, 50.0);
     double tskip = parse_val(in.skip_time, 0.0);
-    int total = (int)(tsim / h); if (total <= 0) total = 1;
-    int skip = in.skip_transient ? (int)(tskip / h) : 0;
-    if (skip < 0) skip = 0;
+    if (!std::isfinite(tsim) || !std::isfinite(tskip)) {
+        result.error = "simulation and skip times must be finite";
+        return result;
+    }
+    // SPICE records t=0 and every grid point through TSTOP. Round off
+    // division noise (e.g. 0.3/0.1) without adding a point past a partial step.
+    double count = std::max(0., tsim) / h;
+    if (in.include_tstop)
+        count = std::floor(count + 4 * std::numeric_limits<double>::epsilon() * count) + 1;
+    const double skipped = in.skip_transient ? std::max(0., tskip) / h : 0.;
+    if (count + skipped > (std::numeric_limits<int>::max)()) {
+        result.error = "too many steps for Phase; increase h or shorten the simulation";
+        return result;
+    }
+    const int total = std::max(1, (int)count);
+    const int skip = (int)skipped;
 
     // параметры: a[0] зарезервирован под CD-коэф. симметрии, a[1..] = params
     int nparams = (int)in.params.size();
@@ -788,6 +803,7 @@ PhaseRunInputs snapshot_phase(PhaseAnalysisSession& s) {
     in.params       = s.params;
     in.step_h       = s.step_h;
     in.sim_time     = s.sim_time;
+    in.include_tstop = s.include_tstop;
     in.skip_time    = s.skip_time;
     in.scheme       = s.scheme;
     in.symmetry_s   = s.symmetry_s;

@@ -49,6 +49,7 @@ AdaptiveCode adaptive_code_for_scheme(const std::vector<CustomScheme>& custom_sc
 // Сессия = сохраняемое состояние (PhaseAnalysisState, domain) + выполнение: future, отмена, прогресс,
 // запуск и опрос. Сериализация (storage) видит только PhaseAnalysisState.
 struct PhaseAnalysisSession : PhaseAnalysisState {
+    bool include_tstop = false;  // imported .tran uses both endpoints of the output grid
     std::chrono::steady_clock::time_point continuation_last_frame;
     // Drop the oldest pairs above continuation_peaks_cap in every buffer. Called
     // after each chunk and when the cap is lowered, so a paused loop shrinks too.

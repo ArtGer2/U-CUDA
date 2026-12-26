@@ -31,6 +31,7 @@ FeaturePoints find_peaks_host_nodes(const std::vector<double>& x, const std::vec
 double parse_val(const std::string& s, double fallback) ;
 
 struct PhaseRunInputs {
+    bool include_tstop = false;
     std::vector<std::string> vars;
     std::vector<std::string> params;
     std::string step_h, sim_time, skip_time;
