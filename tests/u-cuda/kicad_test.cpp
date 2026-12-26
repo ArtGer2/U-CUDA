@@ -276,7 +276,7 @@ void survey() {
         SpiceImportOptions o;
         o.base_dir = p.parent_path().u8string();
         SpiceImportResult r;
-        if (!spice_import(net, o, r, &err)) {
+        if (!spice_import_for_phase(net, o, p.u8string(), r, &err)) {
             std::printf("  %-48s refused: %s\n", name.c_str(), err.c_str());
             continue;
         }

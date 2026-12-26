@@ -306,6 +306,11 @@ void draw_gui(AppModel& model, SystemLibrary& lib, const GuiCallbacks& cb) {
     for (const auto& t : kModeTabs)
         if (!t.always && t.mode == model.app_mode && model.tab_hidden(t.id))
             model.app_mode = AppModel::AppMode::Library;
+    auto phase_only = [&](AppModel::AppMode tab) {
+        return model.circuit_ngspice && tab != AppModel::AppMode::Library &&
+               tab != AppModel::AppMode::Analysis && tab != AppModel::AppMode::Settings;
+    };
+    if (phase_only(model.app_mode)) model.app_mode = AppModel::AppMode::Library;
     int mode = (int)model.app_mode;
     {
         bool first_tab = true;
@@ -313,7 +318,9 @@ void draw_gui(AppModel& model, SystemLibrary& lib, const GuiCallbacks& cb) {
             if (!t.always && model.tab_hidden(t.id)) continue;
             if (!first_tab) ImGui::SameLine();
             first_tab = false;
+            ImGui::BeginDisabled(phase_only(t.mode));
             ImGui::RadioButton(t.label, &mode, (int)t.mode);
+            ImGui::EndDisabled();
         }
     }
 
@@ -763,10 +770,13 @@ void draw_gui(AppModel& model, SystemLibrary& lib, const GuiCallbacks& cb) {
                     if (model.system_hidden(nm) && model.name != nm) continue;
                     if (!header) { ucuda::ui_detail::block_separator(kLibTabName[group]); header = true; }
                     ++listed;
-                    if (ImGui::Selectable(nm.c_str(), model.name == nm))
+                    if (ImGui::Selectable(nm.c_str(), model.name == nm)) {
                         apply_system_switch(model, lib, nm);
+                        if (model.circuit_ngspice) mode = (int)model.app_mode;
+                    }
                     if (dae && ImGui::IsItemHovered())
-                        ImGui::SetTooltip("DAE: DAE methods in Analysis on the GPU;\n"
+                        ImGui::SetTooltip("KiCad ngspice circuits: CPU Phase only.\n"
+                                          "Native DAE: DAE methods in Analysis on the GPU;\n"
                                           "with 'Solve as ODE' (Library -> DAE) — every tab and ODE scheme");
                 }
             }

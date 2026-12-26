@@ -16,6 +16,7 @@
 // Строит System из текущего режима ввода и алфавита.
 
 System SystemEditor::build_system() const {
+    if (circuit_ngspice) throw std::runtime_error("KiCad ngspice circuits support Phase only");
     // ДАУ: X = [x; z], rhs = [f; g], dae_nx = число x (dae_ir.h). Схемы — только ДАУ.
     // dae_as_ode: z подставлены в f — ОДУ по x для всех схем и вкладок (dae_reduce_to_ode), а сами
     // z остаются в состоянии выходами (System::out_exprs): шаг пересчитывает их по новому x, и
@@ -165,6 +166,12 @@ bool SystemEditor::refresh_symbols() {
         return out;
     };
 
+    if (circuit_ngspice) {
+        known_vars = parse_csv(vars_text);
+        known_params.clear();
+        if (plain_text.empty() || known_vars.empty()) error_message = "Empty ngspice circuit. Reimport the file.";
+        return error_message.empty();
+    }
     // ДАУ: переменные — x, затем z (как в X шага), параметры — как в params_text.
     if (is_dae) {
         try {
@@ -227,7 +234,7 @@ bool SystemEditor::poll_circuit_files(bool reset) {
         opt.base_dir = std::filesystem::u8path(circuit_source).parent_path().u8string();
         opt.ideal_opamps = circuit_ideal_opamps;
         SpiceImportResult parsed;
-        spice_import(circuit_netlist, opt, parsed, nullptr);
+        spice_import_for_phase(circuit_netlist, opt, circuit_source, parsed, nullptr);
         circuit_dependencies = parsed.dependencies;
     }
     std::map<std::string, long long> times;
@@ -250,12 +257,13 @@ bool SystemEditor::import_circuit(std::string* report, std::string* err) {
     o.ideal_diodes = circuit_ideal_diodes;
     o.ideal_bjts = circuit_ideal_bjts;
     SpiceImportResult r;
-    const bool parsed = spice_import(net, o, r, err);
+    const bool parsed = spice_import_for_phase(net, o, circuit_source, r, err);
     circuit_dependencies = r.dependencies;
     poll_circuit_files(true);
     if (!parsed) return false;
     // Схема — источник истины: уравнения, номиналы и НУ берутся из неё целиком.
     is_dae = true;
+    is_map = false;
     mode = InputMode::Plain;
     plain_text = r.plain_text;
     vars_text = r.vars_text;
@@ -279,11 +287,14 @@ bool SystemEditor::import_circuit(std::string* report, std::string* err) {
     if (!r.step_h.empty()) step_h = r.step_h;
     circuit_netlist = net;
     circuit_t_stop = r.t_stop;
+    circuit_ngspice = r.ngspice;
+    if (circuit_ngspice) dae_as_ode = false;
     circuit_reimported = true;
     if (note.empty() && !r.title.empty()) note = r.title;
     // Без UIC и без НУ SPICE стартует переходный процесс из рабочей точки — так же и здесь.
     std::string op;
-    if (r.uic) op = "initial values: as given (UIC)";
+    if (r.ngspice) op = r.uic ? "ngspice: UIC" : "ngspice computes the DC operating point on Run";
+    else if (r.uic) op = "initial values: as given (UIC)";
     else if (!r.op_plain_text.empty()) {
         // .ic без UIC, как в SPICE: рабочая точка с удержанными узлами .ic, затем узлы отпускаются (z при
         // старте расчёта согласуются с x уже по исходным уравнениям).
@@ -372,6 +383,7 @@ SystemRecord SystemEditor::to_record() const {
     r.circuit_source = circuit_source;
     r.circuit_netlist = circuit_netlist;
     r.circuit_t_stop = circuit_t_stop;
+    r.circuit_ngspice = circuit_ngspice;
     r.circuit_ideal_opamps = circuit_ideal_opamps;
     r.circuit_no_jcaps = circuit_no_jcaps;
     r.circuit_ideal_diodes = circuit_ideal_diodes;
@@ -455,6 +467,7 @@ void SystemEditor::from_record(const SystemRecord& r) {
     circuit_source = r.circuit_source;
     circuit_netlist = r.circuit_netlist;
     circuit_t_stop = r.circuit_t_stop;
+    circuit_ngspice = r.is_dae && r.circuit_ngspice;
     circuit_reimported = false;
     circuit_dependencies.clear();
     dae_editor.circuit_path.clear();
@@ -535,6 +548,7 @@ void SystemEditor::from_record(const SystemRecord& r) {
     // сразу перегенерируем код загруженной системы (если выбраны методы),
     // чтобы не показывать код от предыдущей системы.
     generated_code.clear();
+    if (circuit_ngspice) return;
     // A map has no scheme_* flag set — its single body is always generated.
     if (is_map
         || scheme_euler || scheme_cromer || scheme_midpoint || scheme_rk4 || scheme_dopri78 || scheme_dopri78_legacy
@@ -631,6 +645,7 @@ void SystemEditor::clear() {
     circuit_source.clear();
     circuit_netlist.clear();
     circuit_t_stop.clear();
+    circuit_ngspice = false;
     circuit_reimported = false;
     circuit_dependencies.clear();
     dae_editor.circuit_path.clear();

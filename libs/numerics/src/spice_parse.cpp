@@ -3,6 +3,7 @@
 #include "ucuda/domain/num_parse.h"
 #include "ucuda/domain/configCUDA.h"
 #include <limits>
+#include "ngspice_internal.h"
 
 #include <algorithm>
 #include <cctype>
@@ -23,6 +24,7 @@ namespace {
 const double kPi = 3.14159265358979323846;
 
 struct SpiceError : std::runtime_error { using std::runtime_error::runtime_error; };
+struct PhaseDevice : SpiceError { using SpiceError::SpiceError; };
 [[noreturn]] void fail(const std::string& m) { throw SpiceError(m); }
 
 std::string lower(std::string s) {
@@ -1913,8 +1915,11 @@ struct Builder {
                 ++n_b;
                 break;
             }
-            if (!m || m->type != "mult")
-                fail(at + "unsupported XSPICE code model " + (m ? m->type : t.back()));
+            if (!m || m->type != "mult") {
+                const auto msg = at + "unsupported XSPICE code model " + (m ? m->type : t.back());
+                if (m && (m->type == "d_pwm" || m->type == "d_state")) throw PhaseDevice(msg);
+                fail(msg);
+            }
             if (!m->raw.empty() || !m->flags.empty())
                 fail(at + "XSPICE mult: only default gains and offsets are supported");
             const auto open = cd.text.find('['), close = cd.text.find(']');
@@ -1938,6 +1943,7 @@ struct Builder {
             break;
         }
         default:
+            if (type == 's') throw PhaseDevice(at + "element type 's' is not supported");
             fail(at + "element type '" + std::string(1, type) + "' is not supported");
         }
     }
@@ -2234,8 +2240,8 @@ struct Builder {
 
 }  // namespace
 
-bool spice_import(const std::string& netlist, const SpiceImportOptions& opt,
-                  SpiceImportResult& out, std::string* err) {
+static bool import_native(const std::string& netlist, const SpiceImportOptions& opt,
+                          SpiceImportResult& out, std::string* err, bool& candidate) {
     std::set<std::string> dependencies;
     try {
         Deck deck;
@@ -2263,8 +2269,210 @@ bool spice_import(const std::string& netlist, const SpiceImportOptions& opt,
         out.dependencies.assign(dependencies.begin(), dependencies.end());
         return true;
     } catch (const std::exception& e) {
+        candidate = dynamic_cast<const PhaseDevice*>(&e) != nullptr;
         out.dependencies.assign(dependencies.begin(), dependencies.end());
         if (err) *err = e.what();
+        return false;
+    }
+}
+
+bool spice_import(const std::string& netlist, const SpiceImportOptions& opt,
+                  SpiceImportResult& out, std::string* err) {
+    bool candidate = false;
+    return import_native(netlist, opt, out, err, candidate);
+}
+
+// Phase-only route for devices without a native stamp. The snapshot contains
+// circuit cards, never interpreter commands or unresolved .include files.
+// Validate again on Run since a saved library can come from another machine.
+namespace {
+struct PhaseDeck {
+    spice_detail::Transient sim;
+    Deck timing;
+    std::set<std::string> paths, seen, used;
+    std::vector<std::string> vars;
+    int depth = 0;
+    double max_step = 0;
+    bool supported = false;
+
+    void terminals(const Card& card) {
+        const auto& t = card.tok;
+        const char kind = lower(t[0])[0];
+        size_t count = 2;
+        if (kind == 'x') {
+            size_t end = 1;
+            while (end < t.size() && lower(t[end]) != "params:" &&
+                   !(end+1 < t.size() && t[end+1] == "=")) ++end;
+            if (end < 3) fail("invalid subcircuit call " + t[0]);
+            count = end - 2;
+        } else if (kind == 'q' || kind == 'm' || kind == 'j') count = 3;
+        else if (kind == 's' || kind == 'e' || kind == 'g') count = 4;
+        else if (kind == 'a' || kind == 'k') return;
+        if (t.size() <= count) fail("missing terminals for " + t[0]);
+        for (size_t i = 1; i <= count; ++i) {
+            const std::string node = lower(t[i]);
+            if (node.empty() || is_ground(node) || !seen.insert(node).second) continue;
+            if (node.find_first_of("\"'{}= \t") != std::string::npos) fail("invalid node " + node);
+            sim.nodes.push_back(node);
+            const auto base = "v_" + sanitize(net_short(node));
+            std::string id = base;
+            for (int j = 2; !used.insert(id).second; ++j) id = base + "_" + std::to_string(j);
+            vars.push_back(id);
+        }
+    }
+
+    void tran(const Card& card) {
+        timing.directive(card, ".tran");
+        const auto& t = card.tok;
+        if (!timing.ignored.empty() || (timing.uic && lower(t.back()) != "uic") ||
+            (timing.has_tstart && eval_value(t[3], timing.global) != 0.))
+            fail("Phase requires .tran TSTEP TSTOP [0 [TMAX]] [UIC]");
+        if (timing.has_tmax) {
+            max_step = eval_value(t[4], timing.global);
+            if (!(max_step > 0 && std::isfinite(max_step))) fail("invalid .tran TMAX");
+        }
+    }
+
+    std::string command(double h, double end) const {
+        return ".tran " + fmt_short(h) + " " + fmt_short(end)
+            + (max_step ? " 0 " + fmt_short(max_step) : "") + (timing.uic ? " uic" : "");
+    }
+
+    void load(const std::string& text, const std::filesystem::path& dir, bool saved, int level = 0) {
+        if (level > 16) fail(".include nested too deep");
+        bool control = false;
+        for (auto& c : read_cards(text, level == 0, level ? nullptr : &timing.title)) {
+            const auto& t = c.tok;
+            if (t.empty() || t[0].empty()) continue;
+            const auto k = lower(t[0]);
+            if (control) { if (k == ".endc") control = false; continue; }
+            if (k == ".control") { control = true; continue; }
+            if (k == ".end") break;
+            if (k == ".title" || k == ".probe" || k == ".save") continue;
+            if (k == ".include" || k == ".inc") {
+                if (saved || t.size() != 2) fail("unexpected .include");
+                const auto path = std::filesystem::absolute(dir / std::filesystem::u8path(t[1])).lexically_normal();
+                paths.insert(path.u8string());
+                std::ifstream input(path, std::ios::binary);
+                if (!input) fail("cannot read " + path.u8string());
+                std::ostringstream data;
+                data << input.rdbuf();
+                load(data.str(), path.parent_path(), false, level + 1);
+                continue;
+            }
+            if (k == ".tran") { tran(c); continue; }
+            if (c.text.find_first_of("\r\n\0", 0, 3) != std::string::npos ||
+                lower(c.text.substr(0, k.size())) != k) fail("invalid SPICE card");
+            if (k == ".subckt") ++depth;
+            else if (k == ".ends") { if (--depth < 0) fail("unexpected .ends"); }
+            else if (k == ".model" && t.size() >= 3) {
+                const auto model = lower(t[2]);
+                if (model == "vswitch") sim.pspice = true;
+                if (model == "d_pwm" || model == "d_state") sim.digital = true;
+                if (model == "sw" || sim.pspice || sim.digital) supported = true;
+                spice_detail::group_model_expressions(c.text);
+                if (model == "d_state") {
+                    for (size_t i = 3; i+2 < t.size(); ++i) {
+                        if (lower(t[i]) != "state_file" || t[i+1] != "=") continue;
+                        const auto path = std::filesystem::absolute(dir / std::filesystem::u8path(t[i+2])).lexically_normal();
+                        paths.insert(path.u8string());
+                        if (!std::filesystem::is_regular_file(path)) fail("missing state table " + path.u8string());
+                        const auto quoted = "\"" + t[i+2] + "\"";
+                        const auto pos = c.text.find(quoted);
+                        if (pos == std::string::npos) fail("state_file requires a quoted path");
+                        c.text.replace(pos, quoted.size(), "\"" + path.generic_u8string() + "\"");
+                    }
+                }
+            } else if (k[0] == '.') {
+                if (k != ".param" && k != ".ic" && k != ".option" && k != ".options")
+                    fail("unsupported Phase directive " + k);
+            } else if (depth == 0) terminals(c);
+            sim.cards.push_back(c.text);
+        }
+        if (control) fail("unterminated .control");
+        if (!level && (depth || vars.empty() || !supported)) fail("missing model, terminals or .ends");
+    }
+
+    void workbook(const std::string& source) {
+        auto path = std::filesystem::u8path(source);
+        if (timing.tstop || lower(path.extension().u8string()) != ".kicad_sch") return;
+        path.replace_extension(".wbk");
+        paths.insert(std::filesystem::absolute(path).u8string());
+        std::ifstream f(path);
+        std::string s;
+        while (std::getline(f, s)) {
+            const auto pos = lower(s).find("\".tran ");
+            if (pos == std::string::npos) continue;
+            const auto end = s.find('"', pos + 1);
+            if (end == std::string::npos) fail("invalid .tran in " + path.u8string());
+            const auto cards = read_cards(s.substr(pos + 1, end - pos - 1), false, nullptr);
+            if (!cards.empty()) tran(cards.front());
+            return;
+        }
+    }
+};
+}
+
+bool spice_import_for_phase(const std::string& netlist, const SpiceImportOptions& opt,
+                            const std::string& source, SpiceImportResult& out, std::string* err) {
+    std::string why;
+    bool candidate = false;
+    if (import_native(netlist, opt, out, &why, candidate)) return true;
+    if (!candidate || opt.ideal_opamps || opt.no_junction_caps || opt.ideal_diodes || opt.ideal_bjts) {
+        if (err) *err = why;
+        return false;
+    }
+    PhaseDeck deck;
+    try {
+        if (!spice_detail::engine_available()) fail("KiCad ngspice.dll unavailable");
+        deck.load(netlist, std::filesystem::u8path(opt.base_dir), false);
+        deck.workbook(source);
+        SpiceImportResult r;
+        r.title = deck.timing.title;
+        r.ngspice = true;
+        r.uic = deck.timing.uic;
+        r.plain_text = "U-CUDA transient\n";
+        for (const auto& line : deck.sim.cards) r.plain_text += line + "\n";
+        if (deck.timing.tstop) {
+            r.step_h = fmt_short(deck.timing.tstep);
+            r.t_stop = fmt_short(deck.timing.tstop);
+            r.plain_text += deck.command(deck.timing.tstep, deck.timing.tstop) + "\n";
+        }
+        r.plain_text += ".end\n";
+        for (size_t i = 0; i < deck.vars.size(); ++i) {
+            if (i) r.vars_text += ", ";
+            r.vars_text += deck.vars[i];
+            r.node_vars.emplace_back(deck.sim.nodes[i], deck.vars[i]);
+        }
+        r.dependencies.assign(deck.paths.begin(), deck.paths.end());
+        r.summary = "KiCad ngspice (CPU), Phase only: " + std::to_string(deck.vars.size()) + " node voltages";
+        r.notes.push_back("Native DAE unavailable: " + why);
+        out = std::move(r);
+        return true;
+    } catch (const std::exception& e) {
+        out.dependencies.insert(out.dependencies.end(), deck.paths.begin(), deck.paths.end());
+        if (err) *err = why + ". ngspice: " + e.what();
+        return false;
+    }
+}
+
+bool ngspice_transient(const std::string& snapshot, const std::vector<std::string>& vars,
+                       double h, double duration, int points,
+                       std::vector<std::vector<double>>& samples, std::string& err) {
+    samples.clear();
+    err.clear();
+    try {
+        if (points < 1 || !(h > 0 && duration > 0 && std::isfinite(h) && std::isfinite(duration)) ||
+            (points - 1.) * h > duration * (1. + 1e-12)) fail("invalid ngspice grid");
+        PhaseDeck deck;
+        deck.load(snapshot, {}, true);
+        if (vars != deck.vars) fail("node list changed, reimport the circuit");
+        deck.sim.cards.push_back(deck.command(h, duration));
+        spice_detail::simulate(deck.sim, h, duration, points, samples);
+        return true;
+    } catch (const std::exception& e) {
+        samples.clear();
+        err = std::string("ngspice: ") + e.what();
         return false;
     }
 }

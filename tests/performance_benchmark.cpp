@@ -138,6 +138,30 @@ int main(int argc, char** argv) {
             })->UseRealTime()->Unit(benchmark::kMicrosecond);
         }
         if (!gpu) {
+#ifdef _WIN32
+            benchmark::RegisterBenchmark("cpu_ngspice_switch", [](benchmark::State& state) {
+                SpiceImportResult deck;
+                std::string err;
+                if (!spice_import_for_phase("* switch\nV1 in 0 5\nV2 ctl 0 PULSE(0 5 1u 10n 10n 3u 10u)\n"
+                    "S1 in out ctl 0 mod\n.model mod sw(ron=1 roff=1e9 vt=2)\nR1 out 0 1k\n.tran 100n 100u\n",
+                    {}, "", deck, &err) || !deck.ngspice) {
+                    state.SkipWithMessage("KiCad ngspice.dll unavailable");
+                    return;
+                }
+                std::vector<std::string> vars;
+                for (const auto& pair : deck.node_vars) vars.push_back(pair.second);
+                std::vector<std::vector<double>> data;
+                for (auto _ : state) {
+                    if (!ngspice_transient(deck.plain_text, vars, 1e-7, 1e-4, 1001, data, err)) {
+                        state.SkipWithError(err.c_str());
+                        break;
+                    }
+                    benchmark::DoNotOptimize(data);
+                }
+                state.counters["input_workload_version"] = 1;
+                state.counters["input_points"] = 1001;
+            })->UseRealTime()->Unit(benchmark::kMicrosecond);
+#endif
             for (const std::string mode : {"initial_conditions", "rejected_ic", "startup"}) {
                 benchmark::RegisterBenchmark(("phase_index2_" + mode).c_str(), [mode](benchmark::State& state) {
                     SpiceImportResult result;

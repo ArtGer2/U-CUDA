@@ -1,4 +1,5 @@
 ﻿#include "session_internal.h"
+#include "ucuda/numerics/spice_parse.h"
 #include <cmath>
 #include <limits>
 #include "ucuda/cuda/rqa.h"
@@ -25,6 +26,17 @@ void PhaseAnalysisSession::remove_projection(int i) {
 }
 
 
+void PhaseAnalysisSession::set_ngspice(const std::string& deck) {
+    ngspice_netlist = deck;
+    if (deck.empty()) return;
+    use_gpu = adaptive.enabled = continuation_mode = continuation_active = circuit_show = false;
+    skip_time = "0";
+    if (ic_sets.size() > 1) ic_sets.resize(1);
+    sys = System{};
+    krs_code.clear();
+    krs_error.clear();
+}
+
 void PhaseAnalysisSession::load_from_record(const SystemRecord& r,
     const std::vector<std::string>& vars_,
     const std::vector<std::string>& params_) {
@@ -40,6 +52,7 @@ void PhaseAnalysisSession::load_from_record(const SystemRecord& r,
     include_tstop = r.is_dae && !r.circuit_t_stop.empty();
     sim_time = include_tstop ? r.circuit_t_stop : "50";
     skip_time = include_tstop ? "0" : "10";
+    set_ngspice(r.circuit_ngspice ? r.plain_text : std::string());
 
     param_values.clear();
     for (const auto& p : params) {
@@ -443,7 +456,17 @@ static AnalysisResult compute_phase_portrait_unchecked(const PhaseRunInputs& in)
     // Явное время t на CPU: фиксированный шаг — через krs_cpu (номер шага ведёт DLL, см.
     // KrsCpuStep::step_index), адаптивный — через DLL адаптивного модуля (run_adaptive_phase).
     const bool timed = system_uses_time(in.sys);
-    if ((in.adaptive.enabled || scheme_is_multistep(in.scheme)) && !in.sys.is_map) {
+    if (!in.ngspice_netlist.empty()) {
+        if (N != 1 || skip || use_override) {
+            result.error = "ngspice requires a single transient starting at zero";
+            return result;
+        }
+        raw.resize(1);
+        if (!ngspice_transient(in.ngspice_netlist, in.vars, h, tsim, total, raw.front(), result.error))
+            return result;
+        result.dae_status = "KiCad ngspice (CPU)";
+    }
+    else if ((in.adaptive.enabled || scheme_is_multistep(in.scheme)) && !in.sys.is_map) {
         if (!run_adaptive_phase(in, dim, N, ic_flat, a, h, tsim, tskip, total, raw, ad_times,
                                 result, calc_ok, calc_err))
             return result;
@@ -602,6 +625,7 @@ static AnalysisResult compute_phase_portrait_unchecked(const PhaseRunInputs& in)
         const auto& ic = in.ic_sets[k];
         std::vector<std::vector<double>>& traj = raw[k];
         if (!traj.empty()) result.final_states[k] = traj.back();
+        if (!in.ngspice_netlist.empty()) result.snapshot.ic_flat.push_back(traj.front());
 
         // Признаки (пики + интервалы) считаем по ПРОРЕЖЕННОМУ ряду и с шагом h*decimator — ровно
         // тот сигнал и тот шаг, что получает peakFinderCUDA в 2D-бифуркации (timeStep = h *
@@ -715,7 +739,7 @@ static AnalysisResult compute_phase_portrait_unchecked(const PhaseRunInputs& in)
             txt += val; if (i + 1 < dim) txt += ",";
         }
         txt += ")";
-        result.ic_text.push_back(txt);
+        result.ic_text.push_back(in.ngspice_netlist.empty() ? txt : "ngspice");
     }
 
     result.ok = result.trajectories.size() > 0;
@@ -747,13 +771,15 @@ static AnalysisResult compute_phase_portrait_unchecked(const PhaseRunInputs& in)
     }
     // Snapshot IC from the user's panel text — not ic_flat, which continuation overwrites
     // with the previous chunk's final X[] so the legend would flicker every frame.
-    result.snapshot.ic_flat.assign(N, std::vector<double>(dim, 0.0));
+    if (in.ngspice_netlist.empty()) result.snapshot.ic_flat.assign(N, std::vector<double>(dim, 0.0));
     result.snapshot.ic_labels.reserve(N);
     for (int k = 0; k < N; ++k) {
         const auto& ic = in.ic_sets[k];
-        for (int i = 0; i < dim; ++i) {
-            auto it = ic.values.find(in.vars[i]);
-            result.snapshot.ic_flat[k][i] = parse_val(it != ic.values.end() ? it->second : "", 0.0);
+        if (in.ngspice_netlist.empty()) {
+            for (int i = 0; i < dim; ++i) {
+                auto it = ic.values.find(in.vars[i]);
+                result.snapshot.ic_flat[k][i] = parse_val(it != ic.values.end() ? it->second : "", 0.0);
+            }
         }
         result.snapshot.ic_labels.push_back(in.ic_sets[k].label);
     }
@@ -804,6 +830,7 @@ PhaseRunInputs snapshot_phase(PhaseAnalysisSession& s) {
     in.step_h       = s.step_h;
     in.sim_time     = s.sim_time;
     in.include_tstop = s.include_tstop;
+    in.ngspice_netlist = s.ngspice_netlist;
     in.skip_time    = s.skip_time;
     in.scheme       = s.scheme;
     in.symmetry_s   = s.symmetry_s;
@@ -838,6 +865,11 @@ PhaseRunInputs snapshot_phase(PhaseAnalysisSession& s) {
     in.circuit_gbw_mhz     = s.circuit_gbw_mhz;
     in.circuit_vsat        = s.circuit_vsat;
     in.circuit_substeps    = s.circuit_substeps;
+    if (!in.ngspice_netlist.empty()) {
+        in.scheme = "ngspice (CPU)";
+        in.use_gpu = in.adaptive.enabled = in.circuit_show = false;
+        in.skip_time = "0";
+    }
     // Continuation: on frames >= 1 resume from the previous chunk's final X[]
     // and skip the transient (already burned in). Size mismatch (user added or
     // removed an IC mid-run) falls back to first-frame semantics.
@@ -998,6 +1030,7 @@ bool PhaseAnalysisSession::poll() {
 
 
 void PhaseAnalysisSession::regenerate_krs() {
+    if (!ngspice_netlist.empty()) return;
     // Раньше здесь лежала вторая копия резолвера, и добавить разбор имени
     // пришлось бы в оба места: панель KRS рисует именно krs_code, а Run идёт
     // через compute_krs_for_scheme. Разъехавшись, они показывали бы одно, а
@@ -1008,6 +1041,7 @@ void PhaseAnalysisSession::regenerate_krs() {
 
 
 void PhaseAnalysisSession::prewarm_gpu() {
+    if (!ngspice_netlist.empty()) return;
     // Фоновый прогрев NVRTC-кэша под новую систему/метод, не дожидаясь Run. Новый прогрев не
     // запускаем, пока предыдущий не закончился: присвоение prewarm_future иначе заблокировало бы
     // ЭТОТ (UI) поток на деструкторе предыдущей async-future. Best-effort — если не успеваем

@@ -1,4 +1,5 @@
 ﻿#include "ucuda/numerics/kicad_import.h"
+#include "ngspice_internal.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -8,6 +9,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <map>
 #include <cctype>
 #include <cstdlib>
 #include <filesystem>
@@ -124,23 +127,9 @@ static bool read_file(const fs::path& p, std::string& out) {
     return true;
 }
 
-bool circuit_source_load(const std::string& path, std::string& netlist,
-                         std::string* log, std::string* err) {
-    const fs::path src = fs::u8path(path);
+static bool export_netlist(const fs::path& src, const std::string& cli, std::string& netlist,
+                           std::string* log, std::string* err) {
     std::error_code ec;
-    if (!fs::exists(src, ec)) { if (err) *err = "file not found: " + path; return false; }
-    if (!circuit_source_is_kicad(path)) {
-        if (!read_file(src, netlist)) { if (err) *err = "cannot read " + path; return false; }
-        return true;
-    }
-
-    const std::string cli = kicad_find_cli();
-    if (cli.empty()) {
-        if (err) *err = "kicad-cli.exe not found (KiCad 7 or newer). Install KiCad, add its bin folder to PATH "
-                        "or set UCUDA_KICAD_CLI; or export the netlist in KiCad (Simulator -> Export SPICE netlist) "
-                        "and open the .cir file.";
-        return false;
-    }
     static std::atomic<int> seq{ 0 };
 #ifdef _WIN32
     const fs::path out = fs::temp_directory_path(ec) /
@@ -201,4 +190,128 @@ bool circuit_source_load(const std::string& path, std::string& netlist,
         return false;
     }
     return true;
+}
+
+// Some vendor libraries nest braces inside an expression. KiCad's library
+// reader stops at the inner '}', drops devices and still writes a partial deck.
+// Only retry on a private copy and never use the failed export.
+bool spice_detail::group_model_expressions(std::string& text) {
+    bool changed = false, in_model = false;
+    size_t i = 0;
+    while (i < text.size()) {
+        const auto end = text.find('\n', i);
+        const auto first = text.find_first_not_of(" \t", i);
+        if (first < end) {
+            if (text[first] != '+') {
+                std::string tag = text.substr(first, 6);
+                for (char& ch : tag) ch = (char)std::tolower((unsigned char)ch);
+                in_model = tag == ".model";
+            }
+            if (in_model) {
+                int level = 0;
+                for (size_t j = first; j < text.size() && j < end; ++j) {
+                    char& ch = text[j];
+                    if (ch == ';' || ch == '$') break;
+                    if (ch == '{') {
+                        if (level++ > 0) { ch = '('; changed = true; }
+                    } else if (ch == '}') {
+                        if (--level < 0) return false;
+                        if (level > 0) ch = ')';
+                    }
+                }
+                if (level) return false;
+            }
+        }
+        if (end == std::string::npos) break;
+        i = end + 1;
+    }
+    return changed;
+}
+
+namespace {
+bool retry_model_export(const fs::path& src, const std::string& cli, std::string& netlist, std::string* log) {
+    std::string sheet;
+    if (!read_file(src, sheet)) return false;
+    const auto parent = fs::absolute(src).parent_path();
+    std::map<std::string, std::string> files;
+    const std::string field = "(property \"Sim.Library\" \"";
+    bool corrected = false;
+    for (size_t i = 0; (i = sheet.find(field, i)) != std::string::npos;) {
+        i += field.size();
+        const auto end = sheet.find('"', i);
+        if (end == std::string::npos) return false;
+        const auto name = sheet.substr(i, end - i);
+        if (name.empty() || files.count(name)) continue;
+        const auto path = fs::u8path(name);
+        // Only local library files belonging to this single sheet.
+        if (path.has_parent_path() || name.find_first_of(":/\\") != std::string::npos ||
+            lower_ext(name) != ".lib" || !fs::is_regular_file(parent / path)) return false;
+        std::string contents;
+        if (!read_file(parent / path, contents)) return false;
+        auto copy = contents;
+        if (spice_detail::group_model_expressions(copy)) { contents.swap(copy); corrected = true; }
+        files.emplace(name, std::move(contents));
+    }
+    if (!corrected) return false;
+    static std::atomic<unsigned> count{0};
+    const auto dir = fs::temp_directory_path() / ("ucuda_export_" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "_" + std::to_string(++count));
+    if (!fs::create_directory(dir)) return false;
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { std::error_code ec; fs::remove_all(path, ec); }
+    } cleanup{dir};
+    auto project = src.filename();
+    project.replace_extension(".kicad_pro");
+    std::string settings;
+    if (read_file(parent / project, settings)) files.emplace(project.u8string(), std::move(settings));
+    files.emplace(src.filename().u8string(), sheet);
+    for (const auto& file : files) {
+        std::ofstream out(dir / fs::u8path(file.first), std::ios::binary);
+        out << file.second;
+        out.close();
+        if (!out) return false;
+    }
+    std::string result, details;
+    if (!export_netlist(dir / src.filename(), cli, result, &details, nullptr)) throw std::runtime_error(details.substr(0, 400));
+    // Keep references to original files for Watch and reopening the saved record.
+    const std::string prefix = dir.generic_u8string() + "/";
+    const std::string original = parent.generic_u8string() + "/";
+    for (size_t pos = 0; (pos = result.find(prefix, pos)) != std::string::npos; pos += original.size())
+        result.replace(pos, prefix.size(), original);
+    netlist.swap(result);
+    if (log) *log = "KiCad export retried with grouped nested .model expressions on a temporary copy.\n" + details;
+    return true;
+}
+} // namespace
+
+bool circuit_source_load(const std::string& path, std::string& netlist,
+                         std::string* log, std::string* err) {
+    const fs::path src = fs::u8path(path);
+    std::error_code ec;
+    if (!fs::exists(src, ec)) { if (err) *err = "file not found: " + path; return false; }
+    if (!circuit_source_is_kicad(path)) {
+        if (!read_file(src, netlist)) { if (err) *err = "cannot read " + path; return false; }
+        return true;
+    }
+
+    const std::string cli = kicad_find_cli();
+    if (cli.empty()) {
+        if (err) *err = "kicad-cli.exe not found (KiCad 7 or newer). Install KiCad, add its bin folder to PATH "
+                        "or set UCUDA_KICAD_CLI; or export the netlist in KiCad (Simulator -> Export SPICE netlist) "
+                        "and open the .cir file.";
+        return false;
+    }
+    std::string failure;
+    if (export_netlist(src, cli, netlist, log, &failure)) return true;
+    netlist.clear();
+    if (failure.find("expected newline") != std::string::npos) {
+        try {
+            if (retry_model_export(src, cli, netlist, log)) return true;
+        } catch (const std::exception& e) {
+            failure += "\nModel export retry: " + std::string(e.what());
+        }
+    }
+    if (err) *err = failure;
+    return false;
 }

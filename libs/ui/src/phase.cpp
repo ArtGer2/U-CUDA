@@ -1062,30 +1062,19 @@ void draw_projection_windows(PhaseAnalysisSession& s, const GuiCallbacks& cb,
 
 
 namespace ucuda::ui_detail {
-void draw_phase_controls(PhaseAnalysisSession& s,
-                                std::function<void()> on_reset_defaults,
-                                AppModel* bc,
-                                const GuiCallbacks* cbp,
-                                const std::function<void()>& on_recompute,
-                                bool handle_ctrl_r,
-                                const std::function<bool()>& draw_integration) {
-    // Чей конфиг правит эта панель — для ПКМ-рассылки "во все такие же".
-    // В Custom эту же панель рисует уровень 3, и источником там остаётся
-    // Custom: его Shared config и есть то, что уйдёт в расчёт.
-    if (bc && on_reset_defaults) {
-        bc->broadcast_source_tab = BroadcastTab::Phase;
-        bc->broadcast_source_idx = 0;
-    }
-    bool changed = false;
+static float ic_label_fit(const PhaseAnalysisSession& s) {
+    float w = 0.0f;
+    for (const auto& c : s.ic_sets) w = std::max(w, ImGui::CalcTextSize(c.label.c_str()).x);
+    return w;
+}
 
-    ImGui::Text("Phase portrait analysis");
-    // Analysis-tab passes a non-null on_reset_defaults; Custom-tab passes
-    // nullptr. Only Analysis is a true library-detached sandbox — in Custom,
-    // this panel is one stage of a pipeline driven by the shared config,
-    // so the sandbox disclaimer would be misleading.
-    if (on_reset_defaults)
-        ImGui::TextDisabled("Changes here are NOT saved to the library (sandbox).");
+static float grow(float w, float need) {
+    need += ImGui::CalcTextSize("0").x;
+    return need > w ? std::min(need, std::max(w, 600.0f)) : w;
+}
 
+static void draw_native_inputs(PhaseAnalysisSession& s, const std::function<void()>& on_reset_defaults,
+                               AppModel* bc, const std::function<bool()>& draw_integration, bool& changed) {
     if (!draw_integration) {
         // метод моделирования + пользовательские схемы из системы
         ImGui::Text("Method:"); ImGui::SameLine();
@@ -1303,11 +1292,6 @@ void draw_phase_controls(PhaseAnalysisSession& s,
     }
     // Ширины столбцов НУ и проекций — общие для всех строк (field_width_handle): ЛКМ по правому
     // краю поля тянет ширину, ПКМ подгоняет её под самое широкое содержимое столбца.
-    auto ic_label_fit = [&] {
-        float w = 0.0f;
-        for (const auto& c : s.ic_sets) w = std::max(w, ImGui::CalcTextSize(c.label.c_str()).x);
-        return w;
-    };
     auto ic_value_fit = [&] {
         float w = 0.0f;
         for (const auto& c : s.ic_sets)
@@ -1318,11 +1302,7 @@ void draw_phase_controls(PhaseAnalysisSession& s,
     // при этом не меняется: строку укоротили — столбец сузился обратно.
     // Запас в один символ — как в общих полях (helper_width): иначе введённый символ на кадр не
     // влезает, и InputText остаётся прокрученным влево в уже расширенном поле.
-    auto grow = [](float w, float need) {
-        need += ImGui::CalcTextSize("0").x;
-        return need > w ? std::min(need, std::max(w, 600.0f)) : w;
-    };
-    const float ic_label_w = grow(field_width("phase.ic_label", 70), input_fit_width(ic_label_fit()));
+    const float ic_label_w = grow(field_width("phase.ic_label", 70), input_fit_width(ic_label_fit(s)));
     const float ic_value_w = grow(field_width("phase.ic_value", 60), ic_value_fit());
     const float ic_value_tree_w = grow(field_width("phase.ic_value_tree", 110), ic_value_fit());
     int ic_to_remove = -1;
@@ -1332,7 +1312,7 @@ void draw_phase_controls(PhaseAnalysisSession& s,
         ImGui::Checkbox("##vis", &ic.visible); ImGui::SameLine();
         ImGui::SetNextItemWidth(ic_label_w);   // ширину не через аргумент: там своя ручка
         InputTextStr("##label", ic.label);
-        field_width_handle("phase.ic_label", [&] { return input_fit_width(ic_label_fit()); });
+        field_width_handle("phase.ic_label", [&] { return input_fit_width(ic_label_fit(s)); });
         ImGui::SameLine();
         const FieldLabels* labels = bc ? &bc->field_labels : nullptr;
         if (bc && !bc->ic_groups.empty()) {
@@ -1376,6 +1356,41 @@ void draw_phase_controls(PhaseAnalysisSession& s,
     }
     if (ic_to_remove >= 0) { s.remove_ic(ic_to_remove); changed = true; }
     if (ImGui::Button("Add initial condition")) { s.add_ic(); }
+}
+
+void draw_phase_controls(PhaseAnalysisSession& s,
+                                std::function<void()> on_reset_defaults,
+                                AppModel* bc,
+                                const GuiCallbacks* cbp,
+                                const std::function<void()>& on_recompute,
+                                bool handle_ctrl_r,
+                                const std::function<bool()>& draw_integration) {
+    // Чей конфиг правит эта панель — для ПКМ-рассылки "во все такие же".
+    // В Custom эту же панель рисует уровень 3, и источником там остаётся
+    // Custom: его Shared config и есть то, что уйдёт в расчёт.
+    if (bc && on_reset_defaults) {
+        bc->broadcast_source_tab = BroadcastTab::Phase;
+        bc->broadcast_source_idx = 0;
+    }
+    bool changed = false;
+
+    ImGui::Text("Phase portrait analysis");
+    // Analysis-tab passes a non-null on_reset_defaults; Custom-tab passes
+    // nullptr. Only Analysis is a true library-detached sandbox — in Custom,
+    // this panel is one stage of a pipeline driven by the shared config,
+    // so the sandbox disclaimer would be misleading.
+    if (on_reset_defaults)
+        ImGui::TextDisabled("Changes here are NOT saved to the library (sandbox).");
+
+    if (s.ngspice_netlist.empty()) {
+        draw_native_inputs(s, on_reset_defaults, bc, draw_integration, changed);
+    } else {
+        ImGui::TextWrapped("KiCad ngspice (CPU) | Transient node voltages");
+        changed |= InputNumStr("Output step (s)##sh", s.step_h, 110);
+        changed |= InputNumStr("Duration (s)##st", s.sim_time, 110);
+        changed |= InputNumStr("Decimation##dec", s.decimation, 110);
+        ImGui::Checkbox("Auto recompute", &s.auto_recompute);
+    }
 
     // проекции
     ucuda::ui_detail::block_separator("Projections");
@@ -1483,7 +1498,7 @@ void draw_phase_controls(PhaseAnalysisSession& s,
                     }
                 ImGui::EndCombo();
             }
-            field_width_handle("phase.rqa_ic", [&] { return combo_fit_width(ic_label_fit()); });
+            field_width_handle("phase.rqa_ic", [&] { return combo_fit_width(ic_label_fit(s)); });
             ImGui::SameLine();
             // Порядок обязан совпадать с rqa::Source (пишется в сессию как int). Нулевой пункт —
             // "не выбрано": дефолта у источника нет намеренно, см. комментарий в Projection.
@@ -1631,7 +1646,7 @@ void draw_phase_controls(PhaseAnalysisSession& s,
     ImGui::Separator();
     // Debug panel: show what kernel/integrator actually computes. Useful for
     // comparing CPU vs GPU runs and catching parsing surprises.
-    if (ucuda::ui_detail::block_header("Debug: KRS body & parsed values")) {
+    if (s.ngspice_netlist.empty() && ucuda::ui_detail::block_header("Debug: KRS body & parsed values")) {
         ImGui::TextDisabled("KRS body — what NVRTC compiles for GPU. On CPU the same RHS\n"
                             "is parsed into an AST and interpreted. For CD the CPU and GPU\n"
                             "algorithms differ (see the second panel). Values below are\n"

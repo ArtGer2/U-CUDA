@@ -31,6 +31,7 @@ FeaturePoints find_peaks_host_nodes(const std::vector<double>& x, const std::vec
 double parse_val(const std::string& s, double fallback) ;
 
 struct PhaseRunInputs {
+    std::string ngspice_netlist;  // validated, flattened transient deck, empty for native systems
     bool include_tstop = false;
     std::vector<std::string> vars;
     std::vector<std::string> params;

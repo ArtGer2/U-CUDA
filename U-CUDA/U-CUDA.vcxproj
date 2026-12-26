@@ -124,6 +124,7 @@ if errorlevel 1 exit /b %errorlevel%
     <ClCompile Include="..\libs\numerics\src\krs_cpu.cpp" />
     <ClCompile Include="..\libs\numerics\src\spice_parse.cpp" />
     <ClCompile Include="..\libs\numerics\src\kicad_import.cpp" />
+    <ClCompile Include="..\libs\numerics\src\ngspice_phase.cpp" />
     <ClCompile Include="..\libs\storage\src\data_export.cpp" />
     <ClCompile Include="..\libs\storage\src\app_config.cpp" />
     <ClCompile Include="..\libs\storage\src\session_basins.cpp" />
@@ -274,6 +275,7 @@ if errorlevel 1 exit /b %errorlevel%
     <ClInclude Include="..\libs\numerics\include\ucuda\numerics\circuit_netlist.h" />
     <ClInclude Include="..\libs\numerics\include\ucuda\numerics\integrator.h" />
     <ClInclude Include="..\libs\numerics\include\ucuda\numerics\kicad_import.h" />
+    <ClInclude Include="..\libs\numerics\src\ngspice_internal.h" />
     <ClInclude Include="..\libs\numerics\include\ucuda\numerics\krs_cpu.h" />
     <ClInclude Include="..\libs\numerics\include\ucuda\numerics\multistep_bdf.h" />
     <ClInclude Include="..\libs\numerics\include\ucuda\numerics\neural_readout.h" />

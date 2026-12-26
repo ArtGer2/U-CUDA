@@ -166,7 +166,7 @@ void library_editor_save(AppModel& model, SystemLibrary& lib) {
             // so the next Run in Parametric/Basins/FastSync/Phase picks up the
             // edited state without reopening the tab.
             model.propagate_to_sessions(sync_circuit);
-            model.generate();
+            if (!model.circuit_ngspice) model.generate();
         }
 
         model.edit_error.clear();

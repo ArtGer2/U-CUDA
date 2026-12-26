@@ -54,6 +54,7 @@ struct SpiceImportOptions {
 };
 
 struct SpiceImportResult {
+    bool ngspice = false;  // plain_text is a SPICE snapshot instead of DAE equations
     std::string title;
     // Поля записи ДАУ (режим Plain).
     std::string plain_text;
@@ -92,6 +93,13 @@ struct SpiceImportResult {
 // на несуществующий источник. Текст ДАУ проверяет вызывающий (parse_dae).
 bool spice_import(const std::string& netlist, const SpiceImportOptions& opt,
                   SpiceImportResult& out, std::string* err);
+
+// Only Phase can use this fallback. All equation consumers keep the strict importer.
+bool spice_import_for_phase(const std::string& netlist, const SpiceImportOptions& opt,
+                            const std::string& source, SpiceImportResult& out, std::string* err);
+bool ngspice_transient(const std::string& snapshot, const std::vector<std::string>& vars,
+                       double h, double duration, int points,
+                       std::vector<std::vector<double>>& samples, std::string& err);
 
 // Обратный путь для кругового теста: netlist, написанный emit_spice_netlist
 // (R, C, V DC, X uc_opamp, умножители B / E POLY), -> CircuitGraph с теми же

@@ -45,6 +45,7 @@ public:
     std::string dae_index_text;    // "x=1, lambda=3", см. SystemRecord
     bool dae_as_ode = false;       // ДАУ -> ОДУ подстановкой z (см. SystemRecord)
     std::string dae_stab_alpha = "10";   // уровень C: (d/dt + alpha)^m g = 0 (см. SystemRecord)
+    bool circuit_ngspice = false;  // Phase with KiCad ngspice, no native DAE
     std::string circuit_t_stop;
     std::vector<std::string> circuit_dependencies;
     bool poll_circuit_files(bool reset = false);

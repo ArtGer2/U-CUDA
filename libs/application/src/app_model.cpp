@@ -21,7 +21,7 @@ bool AppModel::start_phase_analysis() {
     phase_session.load_from_record(r, known_vars, known_params);
     // передать уравнения в сессию и сгенерировать КРС для NVRTC
     try {
-        phase_session.sys = build_system();
+        phase_session.sys = circuit_ngspice ? System{} : build_system();
         // ДАУ, сведённая к ОДУ: z теперь в состоянии (System::out_exprs), наблюдаемые вне
         // состояния ей не нужны.
         phase_session.observables.clear();
@@ -264,12 +264,14 @@ void AppModel::propagate_to_sessions(bool sync_circuit) {
     // в Library поправили, без этой пересборки старый sys остаётся в сессиях
     // до следующего start_*_analysis.
     try {
-        System built = build_system();
+        System built;
+        if (!circuit_ngspice) built = build_system();
         if (sync_circuit && is_dae && !circuit_source.empty()) {
             auto& phase = phase_session;
             const auto previous_vars = phase.vars;
             phase.loaded_system_name = name;
-            phase.vars = built.vars;
+            phase.set_ngspice(circuit_ngspice ? plain_text : std::string());
+            phase.vars = circuit_ngspice ? known_vars : built.vars;
             phase.params = built.params;
             phase.param_values = param_values;
             if (phase.ic_sets.empty()) phase.add_ic();

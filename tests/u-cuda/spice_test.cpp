@@ -9,6 +9,7 @@
 //     -> импорт в ДАУ -> траектория = CircuitSolver (идеальные ОУ).
 #include "ucuda/domain/num_parse.h"
 #include "test_util.h"
+#include "ucuda/numerics/kicad_import.h"
 #include "ucuda/application/app_model.h"
 #include "ucuda/numerics/spice_parse.h"
 #include "ucuda/numerics/circuit_netlist.h"
@@ -792,6 +793,76 @@ void device_simplifications() {
 }
 
 // Минимальные схемы, для которых успешный разбор ещё не гарантирует верной модели.
+static void ngspice_phase() {
+#ifdef _WIN32
+    namespace fs = std::filesystem;
+    const auto cli = kicad_find_cli();
+    if (cli.empty()) return;
+    const auto bin = fs::u8path(cli).parent_path();
+    if (!fs::is_regular_file(bin / "ngspice.dll")) return;
+    const auto dir = ut::fixture_library();
+    const auto file = dir / "switch.cir";
+    const std::string net = "switched load\nV1 in 0 5\nV2 ctl 0 PULSE(0 5 1u 10n 10n 3u 10u)\n"
+        "S1 in out ctl 0 sw1\n.model sw1 sw(ron=1 roff=1e9 vt=2)\nR1 out 0 1k\n"
+        ".control\nquit\n.endc\n.tran 100n 8u\n.end\n";
+    SpiceImportResult r;
+    std::string err, report;
+    ut::require(!spice_import(net, {}, r, &err), "switch cannot be passed to a native DAE");
+    SpiceImportOptions ideal;
+    ideal.ideal_diodes = true;
+    ut::require(!spice_import_for_phase(net, ideal, "", r, &err), "requested simplification ignored");
+    ut::require(!spice_import_for_phase("bad\nY1 n 0 missing\n", {}, "", r, &err), "unrelated refusal hidden");
+    std::ofstream(file) << net;
+    SystemLibrary lib(dir.u8string());
+    auto m = std::make_unique<AppModel>(nullptr);
+    m->name = "Transient switch";
+    m->circuit_source = file.u8string();
+    auto& phase = m->phase_session;
+    auto run = [&] {
+        const bool ok = m->import_circuit(&report, &err);
+        ut::require(ok && m->circuit_ngspice, "Phase import failed " + err);
+        auto saved = lib.load(lib.save(m->to_record()));
+        ut::require(saved.circuit_ngspice && saved.plain_text.find(".control") == std::string::npos,
+                    "invalid saved snapshot");
+        m->from_record(saved);
+        ut::require(m->start_phase_analysis() && !phase.use_gpu, "cannot start CPU Phase");
+        if (!std::getenv("UCUDA_FULL_KICAD") && m->circuit_source != file.u8string()) phase.sim_time = "2e-5";
+        phase.recompute();
+        ut::require(phase.result.ok && phase.result.snapshot.scheme == "ngspice (CPU)",
+                    "ngspice transient failed " + phase.result.error);
+    };
+    run();
+    const auto& trace = phase.result.trajectories.at(0);
+    ut::require(trace.size() == 81 && trace.at(0).at(2) < 1e-4 && trace.at(20).at(2) > 4.99 &&
+                trace.back().at(2) < 1e-4, "switch edge or output grid");
+    std::vector<std::vector<double>> bad;
+    ut::require(!ngspice_transient("bad\n.include missing\n", phase.vars, 1., 1., 2, bad, err),
+                "saved deck cannot load another netlist");
+    // Run KiCad's actual mixed-signal and PSpice examples if installed.
+    // The full workbook intervals are opt-in for the slower bench run.
+    const auto demos = bin.parent_path() / "share/kicad/demos/simulation";
+    for (const char* path : {"class-d/Class-D", "power_supplies/boost/smps-com",
+                             "up-down-counter/up-down-c", "q17/Q17ng"}) {
+        const auto src = demos / (std::string(path) + ".kicad_sch");
+        if (!fs::exists(src) || !fs::exists(demos / (std::string(path) + ".wbk"))) continue;
+        m->circuit_source = src.u8string();
+        m->name = src.stem().u8string();
+        const auto start = std::chrono::steady_clock::now();
+        run();
+        const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start);
+        const auto& raw = phase.result.trajectories.at(0);
+        const auto n = (size_t)std::floor(parse_num(phase.sim_time, 0.) / parse_num(phase.step_h, 1.) + 1e-8);
+        ut::require(n && raw.size() == n+1 && raw.back().size() == phase.vars.size(), "incomplete Phase grid");
+        std::printf("  %s: %zu points x %zu nodes, %.3f s\n", path, raw.size(), phase.vars.size(), elapsed.count());
+    }
+    std::ofstream(file) << "native\nV1 in 0 5\nR1 in x 1k\nC1 x 0 1u\n.tran 1u 1m\n";
+    m->circuit_source = file.u8string();
+    ut::require(m->import_circuit(&report, &err) && !m->circuit_ngspice, "native reimport");
+    m->propagate_to_sessions(true);
+    ut::require(phase.ngspice_netlist.empty() && !phase.sys.rhs.empty(), "stale ngspice session");
+#endif
+}
+
 static void circuit_regressions() {
     const std::string src = "* regression\nV1 in 0 5\n";
     const std::string tran = ".tran 1u 1m UIC\n";
@@ -1086,6 +1157,7 @@ int main() {
         device_simplifications();
         si_prefixes();
         circuit_regressions();
+        ngspice_phase();
         physical_circuits();
         return 0;
     });

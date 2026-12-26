@@ -47,7 +47,7 @@ void draw_library_editor(AppModel& model, SystemLibrary& lib,
     buf.hidden_schemes = model.hidden_schemes;
     buf.hidden_dae_methods = model.hidden_dae_methods;
     if (buf.is_dae) {
-        ImGui::TextWrapped("x' = f(x, z, t),  0 = g(x, z, t). One equation per line: "
+        if (!buf.circuit_ngspice) ImGui::TextWrapped("x' = f(x, z, t),  0 = g(x, z, t). One equation per line: "
                            "x' = ... for each differential variable, 0 = ... for each "
                            "algebraic one. min(a, b) / max(a, b) are available.");
         // Источник — схема: SPICE-netlist или .kicad_sch (через kicad-cli). Импорт перезаписывает
@@ -73,6 +73,7 @@ void draw_library_editor(AppModel& model, SystemLibrary& lib,
             ImGui::Checkbox("Watch##dae_circuit", &cst.circuit_watch);
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("Re-import when the source or a SPICE include changes (checked once a second).");
+            ImGui::BeginDisabled(buf.circuit_ngspice);
             // ОУ: как есть (их .subckt из netlist'а) или идеальные; копия на идеальных — отдельной записью.
             if (ImGui::Checkbox("Ideal op-amps##dae_circuit", &buf.circuit_ideal_opamps) && !buf.circuit_source.empty())
                 cst.circuit_import_now = true;
@@ -143,6 +144,7 @@ void draw_library_editor(AppModel& model, SystemLibrary& lib,
                                           "(name + \" (simplified)\"), next to this one with the full device models.");
                 }
             }
+            ImGui::EndDisabled();
             if (!buf.circuit_source.empty() && cst.circuit_watch) {
                 const double now = ImGui::GetTime();
                 if (now - cst.circuit_poll_t > 1.0) {
@@ -160,12 +162,12 @@ void draw_library_editor(AppModel& model, SystemLibrary& lib,
             if (!add_new && model.edit_original_name == model.loaded_name && buf.circuit_reimported)
                 ImGui::TextWrapped("Save updates Phase parameters, the first initial condition set and transient "
                                    "timing. Other analyses keep their own settings.");
-            if (ImGui::Button("DC operating point##dae")) {
+            if (!buf.circuit_ngspice && ImGui::Button("DC operating point##dae")) {
                 std::string rep, e;
                 if (buf.dae_operating_point(&rep, &e)) { cst.circuit_report = rep; cst.circuit_error.clear(); }
                 else cst.circuit_error = "DC operating point: " + e;
             }
-            if (ImGui::IsItemHovered())
+            if (!buf.circuit_ngspice && ImGui::IsItemHovered())
                 ImGui::SetTooltip("Initial values from x' = 0, g = 0 (for a circuit: capacitor currents and inductor\n"
                                   "voltages zero). Newton starts from the current initial values.");
             if (!cst.circuit_error.empty() || !cst.circuit_report.empty()) {
@@ -177,6 +179,16 @@ void draw_library_editor(AppModel& model, SystemLibrary& lib,
                 }
             }
         }
+    }
+    if (buf.is_dae && buf.circuit_ngspice) {
+        ImGui::TextWrapped("KiCad ngspice (CPU) | Phase only. Edit the source and use Re-read to update this circuit.");
+        ImGui::TextWrapped("Node voltages: %s", buf.vars_text.c_str());
+        if (ImGui::TreeNode("SPICE snapshot")) {
+            ImGui::TextUnformatted(buf.plain_text.c_str());
+            ImGui::TreePop();
+        }
+    }
+    else if (buf.is_dae) {
         ImGui::Text("Equations:");
         InputTextMultilineStr("##dae_eqs", buf.plain_text, ImVec2(-1, 160));
         // Вспомогательные функции — как у ОДУ: подставляются в уравнения при разборе.
@@ -454,6 +466,9 @@ void apply_system_switch(AppModel& model, SystemLibrary& lib,
 {
     try {
         model.from_record(lib.load(name));
+        if (model.circuit_ngspice && model.app_mode != AppModel::AppMode::Library &&
+            model.app_mode != AppModel::AppMode::Settings)
+            model.app_mode = AppModel::AppMode::Analysis;
         switch (model.app_mode) {
         case AppModel::AppMode::Analysis: {
             model.start_phase_analysis();
