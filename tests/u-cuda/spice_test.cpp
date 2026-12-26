@@ -115,6 +115,26 @@ void sources() {
         const double ref = ode_ref([&](double t, double y) { return (vs(t) - y) / 1e-3; }, 0.0, 4e-3, 400000);
         const auto y = run(m, DaeScheme::Radau5, 1e-5, 4e-3);
         ut::approx(y[(size_t)m.idx("vc_c1")], ref, 1e-8, "periodic PULSE, RC");
+        for (auto method : {DaeScheme::ROS2, DaeScheme::ROS3P, DaeScheme::Rodas4}) {
+            const auto v = run(m, method, 1e-6, 4e-3);
+            ut::approx(v[m.idx("vc_c1")], ref, 2e-5, "Rosenbrock periodic RC");
+        }
+        PhaseAnalysisSession phase;
+        phase.sys = m.sys;
+        phase.vars = m.sys.vars;
+        phase.params = m.sys.params;
+        for (const auto& kv : m.r.param_values) phase.param_values[kv.first] = kv.second;
+        phase.ic_sets.resize(1);
+        phase.use_gpu = false;
+        phase.scheme = "DAE Rodas4";
+        phase.adaptive.enabled = true;
+        phase.adaptive.hmax = "1e-5";
+        phase.step_h = "1e-5";
+        phase.sim_time = "0.0041"; // sample 400 is t = 4 ms
+        phase.skip_time = "0";
+        phase.recompute();
+        ut::require(phase.result.ok && phase.result.trajectories.at(0).size() > 400, "adaptive RC sample unavailable: " + phase.result.error);
+        ut::approx(phase.result.trajectories.at(0).at(400).at(m.idx("vc_c1")), ref, 2e-5, "adaptive pulse");
         ut::require(m.r.plain_text.find("floor(") != std::string::npos, "PULSE uses periodic phase");
     }
     {   // PWL тока в R || C; I течёт из 0 через источник в out
@@ -944,8 +964,58 @@ static void physical_circuits() {
     }
 }
 
+static void review_circuits() {
+    auto cap = import("* index 2\nV1 x 0 PULSE(0 1 1u 2u 2u 5u 10u)\nC1 x 0 1u\n.tran 1n 20u UIC\n");
+    ut::require(dae_structural_index(cap.sys) == 2, "PULSE across C must have index 2");
+    ut::approx(run(cap, DaeScheme::Rodas4, 1e-8, 15e-6)[cap.idx("v_x")], 1., 1e-7, "index 2 pulse");
+
+    const auto nested = operating_point("* nested\nV1 x 0 0.1\nC1 x 0 1u\n.model md D(IS=1e-8)\n"
+        "X1 x 0 outer sat=2p\n.subckt outer a b params: sat=1p\n.model md D(IS={sat})\n"
+        ".subckt inner a b params: sat=3p\nD1 a b md\n.ends\nX2 a b inner\n.ends\n");
+    ut::approx(-nested.X[nested.idx("i_v1")], 2e-12*std::expm1(.1/kVt) + .1*kDeviceGmin, 1e-14, "lexical diode model");
+
+    // ngspice 47 uses signed Vds in channel-length modulation.
+    for (const char* sign : {"", "-"}) {
+        const bool reverse = *sign != 0;
+        auto mos = operating_point(std::string("* mos\nV1 d 0 ") + sign + "0.1\nV2 g 0 " +
+             (reverse ? "4.9" : "5") + "\nM1 d g 0 pw\n.model pw VDMOS KP=2 VTO=3 LAMBDA=1 Ron=5m Qg=7n BV=60\n");
+        ut::approx(mos.X[mos.idx("i_v1")], reverse ? .351 : -.429, 1e-8, "VDMOS reverse channel");
+        bool warning = false;
+        for (const auto& note : mos.r.notes)
+            if (note.find("not modelled: bv") != std::string::npos && note.find("ron") == std::string::npos &&
+                note.find("qg") == std::string::npos) warning = true;
+        ut::require(warning, "VDMOS BV warning");
+    }
+    const std::string sub = "* instance\nV1 x 0 1\nC1 x 0 1u\nX1 x 0 block m=";
+    const std::string resistor = "\n.subckt block a b\nR1 a b 10\n.ends\n";
+    SpiceImportResult result;
+    std::string err;
+    ut::require(!spice_import(sub + "2" + resistor, {}, result, &err) &&
+                err.find("multiplier m") != std::string::npos, "undeclared m ignored");
+    operating_point(sub + "1" + resistor);
+    auto declared = operating_point(sub + "2\n.subckt block a b params: m=1\nR1 a b {10/m}\n.ends\n");
+    ut::approx(declared.X[declared.idx("i_v1")], -.2, 1e-10, "explicit m parameter");
+
+    ut::require(spice_import("* impossible\nV1 x 0 0\nR1 y 0 1\nB1 y 0 I={V(y)^2+1}\nC1 x 0 1u\n"
+                             ".tran 1u 1m UIC\n", {}, result, &err), "import KCL test");
+    const auto dae = parse_dae(result.plain_text, result.vars_text, result.alg_text, result.params_text);
+    std::vector<double> params{.5};
+    for (const auto& k : dae.params) params.push_back(parse_num(result.param_values.at(k), 0.));
+    const auto circuit = dae.as_codegen_system();
+    std::vector<double> state(circuit.vars.size());
+    const auto seed = state;
+    ut::require(!dae_consistent_z(circuit, params.data(), (int)params.size(), 0., state.data(), &err)
+                && seed == state, "inconsistent KCL must fail without changing the state");
+
+    const auto random = operating_point("* random\nV1 x 0 TRNOISE(0.1 1u 0 0)\nR1 x 0 1k\n");
+    const auto z = run(random, DaeScheme::Rodas4, 1e-8, 1.5e-6);
+    ut::approx(z[random.idx("v_x")], run(random, DaeScheme::Radau5, 1e-8, 1.5e-6)[random.idx("v_x")],
+               1e-8, "noise between transitions");
+}
+
 int main() {
     return ut::run_main("spice", []() -> int {
+        review_circuits();
         sources();
         subcircuits();
         round_trip();

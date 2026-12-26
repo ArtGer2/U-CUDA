@@ -1,4 +1,5 @@
-﻿#include "ucuda/cuda/nvrtc_engine.h"
+﻿#include "ucuda/analysis/analysis_session.h"
+#include "ucuda/cuda/nvrtc_engine.h"
 #include "ucuda/cuda/parametric_engine.h"
 #include "ucuda/equations/codegen.hpp"
 #include "ucuda/domain/num_parse.h"
@@ -89,44 +90,101 @@ int main(int argc, char** argv) {
     const std::string backend = requestedBackend ? requestedBackend : "all";
     for (bool gpu : {false, true}) {
         if (backend != "all" && backend != (gpu ? "gpu" : "cpu")) continue;
-        const std::string name = gpu ? "gpu_spice_laser_junction" : "cpu_spice_laser_junction";
-        benchmark::RegisterBenchmark(name.c_str(), [gpu, name](benchmark::State& state) {
-            try {
-                SpiceImportResult result;
-                std::string err;
-                if (!spice_import("* diode\nI1 0 x 100m\nD1 x 0 laser\n.model laser D(IS=1e-22 N=1.5)\n"
-                                  "C1 x 0 1p\n.tran 1p 1n UIC\n", {}, result, &err)) throw std::runtime_error(err);
-                const auto dae = parse_dae(result.plain_text, result.vars_text, result.alg_text, result.params_text);
-                const auto sys = dae.as_codegen_system();
-                const int n = (int)sys.vars.size();
-                std::vector<double> ic(n), a{.5};
-                for (const auto& p : dae.params) a.push_back(parse_num(result.param_values.at(p), 0.));
-                a.insert(a.end(), {4., 1e-12, 25., 1.});
-                if (!dae_consistent_z(sys, a.data(), (int)a.size(), 0., ic.data(), &err)) throw std::runtime_error(err);
-                auto& module = warm_workload<PhaseModule>(name, [] { return std::make_shared<PhaseModule>(); });
-                if (!module.ready) {
-                    const auto body = codegen_dae_scheme(sys, DaeScheme::Radau5);
-                    std::vector<KrsCpuDiag> diags;
-                    if (gpu ? !module.engine.compile(body, n) : !module.step.compile(body, n, (int)a.size(), diags))
-                        throw std::runtime_error("Diode compile failed " + module.engine.error());
-                    module.ready = true;
-                }
-                std::vector<std::vector<double>> cpu;
-                std::vector<std::vector<std::vector<double>>> device;
-                auto run = [&] {
-                    const bool ok = gpu ? module.engine.run_phase_portraits(ic, 1, a, 1e-12, 1001, 0, device)
-                        : computePhasePortraitCPU_custom(module.step.fn(), ic.data(), n, a.data(), (int)a.size(), 1e-12, 1001, 0, cpu);
-                    if (!ok) throw std::runtime_error("Diode trajectory failed");
-                    return (gpu ? device.at(0) : cpu).at(1000).at(0);
-                };
-                const auto expected = 1.5*kDeviceVt*std::log(1e21);
-                if (!(std::abs(run() - expected) < 1e-8)) throw std::runtime_error("Incorrect diode voltage");
-                for (auto _ : state) { const auto v = run(); benchmark::DoNotOptimize(v); }
-                state.counters["input_steps"] = 1000;
-                state.counters["input_dimension"] = n;
-                state.counters["input_workload_version"] = 1;
-            } catch (const std::exception& e) { state.SkipWithError(e.what()); }
-        })->UseRealTime()->Unit(benchmark::kMicrosecond);
+        for (bool pulse : {false, true}) {
+            const std::string name = std::string(gpu ? "gpu_" : "cpu_") +
+                (pulse ? "spice_pulse_rodas4" : "spice_laser_junction");
+            benchmark::RegisterBenchmark(name.c_str(), [gpu, name, pulse](benchmark::State& state) {
+                try {
+                    SpiceImportResult result;
+                    std::string err;
+                    if (!spice_import(pulse ? "* pulse\nV1 in 0 PULSE(0 1 1u 2u 2u 50u 100u)\nR1 in x 1k\nC1 x 0 1u\n.tran 1u 1m UIC\n" :
+                                      "* diode\nI1 0 x 100m\nD1 x 0 laser\n.model laser D(IS=1e-22 N=1.5)\n"
+                                      "C1 x 0 1p\n.tran 1p 1n UIC\n", {}, result, &err)) throw std::runtime_error(err);
+                    const auto dae = parse_dae(result.plain_text, result.vars_text, result.alg_text, result.params_text);
+                    const auto sys = dae.as_codegen_system();
+                    const int n = (int)sys.vars.size();
+                    std::vector<double> ic(n), a{.5};
+                    for (const auto& p : dae.params) a.push_back(parse_num(result.param_values.at(p), 0.));
+                    a.insert(a.end(), {4., 1e-12, 25., 1.});
+                    if (!dae_consistent_z(sys, a.data(), (int)a.size(), 0., ic.data(), &err)) throw std::runtime_error(err);
+                    auto& module = warm_workload<PhaseModule>(name, [] { return std::make_shared<PhaseModule>(); });
+                    if (!module.ready) {
+                        const auto body = codegen_dae_scheme(sys, pulse ? DaeScheme::Rodas4 : DaeScheme::Radau5);
+                        std::vector<KrsCpuDiag> diags;
+                        if (gpu ? !module.engine.compile(body, n) : !module.step.compile(body, n, (int)a.size(), diags))
+                            throw std::runtime_error("Circuit compile failed " + module.engine.error());
+                        module.ready = true;
+                    }
+                    std::vector<std::vector<double>> cpu;
+                    std::vector<std::vector<std::vector<double>>> device;
+                    const double h = pulse ? 1e-6 : 1e-12;
+                    auto run = [&] {
+                        if (pulse && !gpu) module.step.step_index(0);
+                        const bool ok = gpu ? module.engine.run_phase_portraits(ic, 1, a, h, 1001, 0, device)
+                            : computePhasePortraitCPU_custom(module.step.fn(), ic.data(), n, a.data(), (int)a.size(), h, 1001, 0, cpu);
+                        if (!ok) throw std::runtime_error("Circuit trajectory failed");
+                        return (gpu ? device.at(0) : cpu).at(1000).at(0);
+                    };
+                    // Exact RC response from integrating the ten trapezoids over 1 ms.
+                    const auto expected = pulse ? 0.3214525248213963 : 1.5*kDeviceVt*std::log(1e21);
+                    const double observed = run();
+                    if (!(std::abs(observed - expected) < (pulse ? 1e-3 : 1e-8)))
+                        throw std::runtime_error("Incorrect circuit voltage " + std::to_string(observed));
+                    for (auto _ : state) { const auto v = run(); benchmark::DoNotOptimize(v); }
+                    state.counters["input_steps"] = 1000;
+                    state.counters["input_dimension"] = n;
+                    state.counters["input_workload_version"] = 1;
+                } catch (const std::exception& e) { state.SkipWithError(e.what()); }
+            })->UseRealTime()->Unit(benchmark::kMicrosecond);
+        }
+        if (!gpu) {
+            for (const std::string mode : {"initial_conditions", "rejected_ic", "startup"}) {
+                benchmark::RegisterBenchmark(("phase_index2_" + mode).c_str(), [mode](benchmark::State& state) {
+                    SpiceImportResult result;
+                    std::string err;
+                    // An impossible KCL constraint forces the failed-initialization path.
+                    if (!spice_import(mode == "rejected_ic" ?
+                            "* singular\nV1 x 0 0\nR1 y 0 1\nB1 y 0 I={V(y)^2+1}\nC1 x 0 1u\n.tran 1u 1m UIC\n" :
+                            "* index 2\nV1 x 0 0\nC1 x 0 1u\n.tran 1u 1m UIC\n", {}, result, &err)) {
+                        state.SkipWithError(err.c_str());
+                        return;
+                    }
+                    const auto dae = parse_dae(result.plain_text, result.vars_text, result.alg_text, result.params_text);
+                    const auto sys = dae.as_codegen_system();
+                    std::vector<double> x(sys.vars.size()), a{.5};
+                    for (const auto& p : dae.params) a.push_back(parse_num(result.param_values.at(p), 0.));
+                    if (mode == "startup") {
+                        PhaseAnalysisSession phase;
+                        phase.sys = sys;
+                        phase.vars = sys.vars;
+                        phase.params = dae.params;
+                        for (const auto& kv : result.param_values) phase.param_values[kv.first] = kv.second;
+                        phase.ic_sets.resize(1);
+                        phase.use_gpu = false;
+                        phase.scheme = "DAE Radau IIA (5)";
+                        phase.step_h = "1e-6";
+                        phase.sim_time = "2e-6";
+                        phase.skip_time = "0";
+                        for (auto _ : state) {
+                            phase.recompute();
+                            if (!phase.result.ok) {
+                                state.SkipWithError(phase.result.error.c_str());
+                                break;
+                            }
+                        }
+                        return;
+                    }
+                    const bool reject = mode == "rejected_ic";
+                    for (auto _ : state) {
+                        x[0] = reject ? 1. : 0.;
+                        if (dae_consistent_z(sys, a.data(), (int)a.size(), 0., x.data(), &err) == reject) {
+                            state.SkipWithError(err.c_str());
+                            break;
+                        }
+                    }
+                })->UseRealTime()->Unit(benchmark::kMicrosecond);
+            }
+        }
     }
     for (const auto& c : regression::builtin_cases()) {
         if (c.scheme == Scheme::Map) continue;

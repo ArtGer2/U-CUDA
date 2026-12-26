@@ -1,6 +1,8 @@
 ﻿#include "ucuda/numerics/spice_parse.h"
 #include "ucuda/equations/dae_devices.h"
 #include "ucuda/domain/num_parse.h"
+#include "ucuda/domain/configCUDA.h"
+#include <limits>
 
 #include <algorithm>
 #include <cctype>
@@ -356,6 +358,7 @@ struct Subckt {
     std::vector<std::pair<std::string, std::string>> defaults;
     std::vector<Card> cards;
     std::map<std::string, Model> models;
+    std::map<std::string, Subckt> children;
 };
 
 // Всё, что читает файл: подсхемы, модели, параметры, директивы. Общее для импорта в ДАУ
@@ -400,7 +403,8 @@ struct Deck {
                     if (c.tok[i + 1] != "=") fail("line " + std::to_string(c.line) + ": bad .subckt parameter list");
                     s.defaults.push_back({ lower(c.tok[i]), c.tok[i + 2] });
                 }
-                Subckt& slot = subckts[lower(s.name)];
+                auto& definitions = open.empty() ? subckts : open.back()->children;
+                Subckt& slot = definitions[lower(s.name)];
                 slot = s;
                 open.push_back(&slot);
                 continue;
@@ -735,6 +739,7 @@ struct Builder {
         std::map<std::string, std::string> pins;      // вывод подсхемы -> ключ внешнего узла
         const Scope* scope = nullptr;
         const Subckt* definition = nullptr;
+        const Ctx* lexical_parent = nullptr; // live enclosing instance during recursive expansion
         int depth = 0;
         std::string group;                            // группа параметров подсхемы "OPA2134/XU1"
     };
@@ -973,6 +978,8 @@ struct Builder {
         auto clamp = [](const std::string& u) { return "min(max(" + u + ", 0), 1)"; };
         if (kind.empty()) return param(name, dc);
         if (kind == "trnoise" || kind == "trrandom") {
+            if (std::numeric_limits<numb>::digits < 48)
+                fail(at + kind + " needs double precision for the 48-bit noise generator");
             // Counter-based samples: adaptive retries and CPU/GPU evaluate
             // the same path without mutating RNG state. All modular products
             // stay within the exact integer range of a double.
@@ -1173,18 +1180,23 @@ struct Builder {
     // Модель прибора по имени и проверка типа: "d" — D, "npn" — NPN/PNP, "njf" — NJF/PJF.
     // Параметры вычисляются в области видимости элемента; модель из .subckt — своя у каждого экземпляра
     // (имя с префиксом экземпляра: параметры a[] тоже свои), общая — одна на весь netlist.
-    const Model* find_model(const std::string& name, const Ctx& c) const {
+    const Model* find_model(const std::string& name, const Ctx& c, const Ctx** owner = nullptr) const {
         const auto key = lower(name);
-        if (c.definition) {
-            const auto it = c.definition->models.find(key);
-            if (it != c.definition->models.end()) return &it->second;
+        for (auto ctx = &c; ctx && ctx->definition; ctx = ctx->lexical_parent) {
+            const auto& models = ctx->definition->models;
+            const auto it = models.find(key);
+            if (it != models.end()) {
+                if (owner) *owner = ctx;
+                return &it->second;
+            }
         }
         const auto it = deck.models.find(key);
         return it == deck.models.end() ? nullptr : &it->second;
     }
     std::map<std::string, Model> model_inst;
     const Model& model(const std::string& name, const char* kind, const std::string& at, const Ctx& c) {
-        const Model* found = find_model(name, c);
+        const Ctx* owner = &c;
+        const Model* found = find_model(name, c, &owner);
         if (!found) fail(at + "unknown model " + name);
         const Model& src = *found;
         const std::string& ty = src.type;
@@ -1192,13 +1204,13 @@ struct Builder {
         const bool ok = k == "vdmos" ? ty == k : k == "d" ? ty == "d" : k == "npn" ? (ty == "npn" || ty == "pnp")
                       : k == "nmos" ? (ty == "nmos" || ty == "pmos") : (ty == "njf" || ty == "pjf");
         if (!ok) fail(at + "model " + name + " has type " + ty);
-        const std::string key = (src.in_subckt ? c.prefix : std::string()) + lower(name);
+        const std::string key = (src.in_subckt ? owner->prefix : std::string()) + lower(name);
         auto mi = model_inst.find(key);
         if (mi != model_inst.end()) return mi->second;
         Model m = src;
-        if (src.in_subckt) m.name = c.prefix + src.name;
+        if (src.in_subckt) m.name = owner->prefix + src.name;
         for (const auto& kv : src.raw) {
-            try { m.p[kv.first] = eval_value(kv.second, src.in_subckt ? *c.scope : deck.global); }
+            try { m.p[kv.first] = eval_value(kv.second, src.in_subckt ? *owner->scope : deck.global); }
             catch (const std::exception&) { m.bad.insert(kv.first); }
         }
         return model_inst[key] = m;
@@ -1248,7 +1260,8 @@ struct Builder {
         cur_group = saved_group;
         std::string skip;
         for (const auto& kv : m.raw)
-            if (kv.first == "mfg" || kv.first == "type" || kv.first == "icrating" || kv.first == "vceo"
+            if ((m.type == "vdmos" && (kv.first == "ron" || kv.first == "qg"))
+                || kv.first == "mfg" || kv.first == "type" || kv.first == "icrating" || kv.first == "vceo"
                 || kv.first == "vds" || kv.first == "iave" || kv.first == "vpk") continue;   // справочные поля
             else if (std::find(ignored.begin(), ignored.end(), kv.first) != ignored.end()) skip += " " + kv.first;
             else if (std::find(keys.begin(), keys.end(), kv.first) == keys.end()) skip += " " + kv.first + "(?)";
@@ -1313,12 +1326,13 @@ struct Builder {
             "cgs","cgdmin","cgdmax","a","is","n","cjo","vj","m","fc","tt"
         };
         for (const auto& kv : m.raw)
-            if (std::find(keys.begin(), keys.end(), kv.first) == keys.end() && kv.first != "mfg" && kv.first != "vds")
+            if (std::find(keys.begin(), keys.end(), kv.first) == keys.end() && kv.first != "mfg" && kv.first != "vds"
+                && kv.first != "ron" && kv.first != "qg" && kv.first != "bv")
                 fail(at + "unsupported VDMOS parameter " + kv.first);
         const auto& mp = model_params(m, keys, {
             p ? -3. : 3., p ? 10. : 20., .1, 0, 0, 1, 0, 0, 0, 0, 0, 1e15,
             1.4e-9, 2e-11, 2e-9, 1, 1e-14, 1, 5e-10, .8, .5, .5, 0
-        }, {});
+        }, { "bv" });
         for (const auto* k : { "kp", "ksubthres", "mtriode", "rds", "n", "vj", "is" })
             if (!(mpv(m, k, 1) > 0)) fail(at + "nonpositive VDMOS " + k);
         for (const auto* k : { "rs", "rd", "rg", "rb", "cgs", "cgdmin", "cgdmax", "cjo", "tt" })
@@ -1941,7 +1955,20 @@ struct Builder {
         const std::string key = c.prefix + lower(t[0]);
         // ОУ: "как есть" — подсхема из netlist'а разворачивается по элементам; идеальным он
         // становится, если так просили (ideal_opamps) или подсхемы в файле нет.
-        const bool defined = deck.subckts.count(lower(sub)) > 0;
+        const auto sub_key = lower(sub);
+        const Ctx* parent = &c;
+        while (parent && parent->definition && !parent->definition->children.count(sub_key))
+            parent = parent->lexical_parent;
+        const auto& definitions = parent && parent->definition ? parent->definition->children : deck.subckts;
+        const auto it = definitions.find(sub_key);
+        const bool defined = it != definitions.end();
+        for (const auto& kv : over) {
+            if (kv.first != "m") continue;
+            if (defined && std::any_of(it->second.defaults.begin(), it->second.defaults.end(),
+                                      [](const auto& d) { return d.first == "m"; })) continue;
+            if (eval_value(kv.second, *c.scope) != 1.)
+                fail(at + "unsupported subcircuit multiplier m (only m=1 or declared parameters supported)");
+        }
         const bool is_opamp = opamp_table(sub) || lower(sub) == "uc_opamp";
         if (is_opamp && (opt.ideal_opamps || !defined)) {
             if (nodes.size() != 3 && nodes.size() != 5)
@@ -1955,8 +1982,7 @@ struct Builder {
             return;
         }
         if (is_opamp) notes.push_back(name + ": " + sub + " imported as is (its .subckt model)");
-        auto it = deck.subckts.find(lower(sub));
-        if (it == deck.subckts.end()) fail(at + "unknown subcircuit " + sub);
+        if (!defined) fail(at + "unknown subcircuit " + sub);
         const Subckt& s = it->second;
         if (s.pins.size() != nodes.size())
             fail(at + sub + " has " + std::to_string(s.pins.size()) + " pins, the instance gives "
@@ -1970,7 +1996,8 @@ struct Builder {
         // узлы-выводы должны существовать снаружи
         for (size_t k = 0; k < nodes.size(); ++k) node_of(nodes[k], c);
         auto sc = std::make_unique<Scope>();
-        sc->parent = &deck.global;
+        in.lexical_parent = parent;
+        sc->parent = parent ? parent->scope : &deck.global;
         in.definition = &s;
         // Выражения экземпляра относятся к вызывающей схеме. Зависимые
         // умолчания должны видеть уже подставленные аргументы экземпляра.

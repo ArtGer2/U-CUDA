@@ -1299,6 +1299,22 @@ bool dae_consistent_z(const System& s, const double* a, int na, double t0, doubl
     // Never use this for time-dependent sources or move the requested x0.
     if (system_uses_time(s)) return false;
     const size_t n = s.vars.size();
+    // Reject non-equilibria before paying for DC continuation. Scale each
+    // residual by the change possible within the accepted displacement of X.
+    System residual = s;
+    residual.dae_nx = -1;
+    SystemEvaluator ev(residual);
+    if (!ev.has_jacobian()) return false;
+    std::vector<double> params(s.params.size() + 1, 0.), f(n), jac(n*n);
+    for (size_t j = 0; j < params.size() && (int)j < na; ++j) params[j] = a[j];
+    ev.eval(X, params.data(), f.data());
+    ev.eval_jacobian(X, params.data(), jac.data());
+    for (size_t i = 0; i < n; ++i) {
+        double bound = 1e-9; // DC solver residual tolerance
+        for (size_t j = 0; j < n; ++j)
+            bound += std::fabs(jac[i*n + j]) * (1e-12 * (1. + std::fabs(X[j])));
+        if (!std::isfinite(bound) || !(std::fabs(f[i]) <= bound)) return false;
+    }
     std::vector<double> op(X, X + n);
     if (!dae_dc_operating_point(s, a, na, t0, op.data(), nullptr, nullptr)) return false;
     for (size_t i = 0; i < n; ++i)
