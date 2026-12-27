@@ -8,7 +8,13 @@ import numpy as np
 
 from arithmetic import Model
 from cases import read
-from evaluate import measurements, reference_arrays
+from evaluate import (
+    measurements,
+    normal_trace,
+    raw_trace,
+    reference_arrays,
+    validation_grid,
+)
 
 
 def indices(t, arrays):
@@ -37,16 +43,32 @@ def plot(d):
     if c["noise"]:
         draw_signals(d, c, {"ngspice · случайная реализация": ng}, t, report=True)
         return
+    coverage = result.get("error", {}).get("coverage")
+    if not coverage:
+        coverage = base.get("native", {}).get("error", {}).get("coverage")
+    dense = fine and bool(coverage)
+    if dense:
+        t, ref = validation_grid(d, c, coverage["substeps"])
+        ng = normal_trace(d, c, t)
+    elif c["h"] and "error" not in result and "native" not in base:
+        # A rejected incomplete solver run still has a useful adaptive reference.
+        with np.load(d / ("fine.npz" if fine else "ng.npz"), allow_pickle=False) as data:
+            if "raw_t" in data:
+                if fine:
+                    t, ref = raw_trace(d, "fine", c)
+                    ng = normal_trace(d, c, t)
+                else:
+                    t, ng = raw_trace(d, "ng", c)
     curves = {"ngspice · уточнённый": ref} if fine else {}
     curves["ngspice"] = ng
-    if "native" in base:
-        u, _ = measurements(d, c, "native", t)
+    if "native" in base and not (dense and base["native"].get("delegated")):
+        u, _ = measurements(d, c, "native", t, interpolate=dense)
         curves[base["native"]["engine"]] = u
     channels = None
     label = ""
     if "error" in result:
         m = Model(read(d / f"answer-{result['attempt']}.json")["answer"], c, None)
-        ai, _ = measurements(d, c, "candidate", t, m)
+        ai, _ = measurements(d, c, "candidate", t, m, interpolate=dense)
         label = "ИИ" if result["status"] == "verified" else "ИИ · не принято"
         curves[label] = ai
         channels = result["error"]["channels"]

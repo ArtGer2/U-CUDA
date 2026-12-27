@@ -101,6 +101,159 @@ class Circuit(unittest.TestCase):
         a["algebraic"][1]["expr"] = "w-v"
         self.assertFalse(Model(a, self.c, self.d).assignments)
 
+    def test_refine_preserves_transient_source_defaults(self):
+        from spice import refine_tran
+
+        for source in ("PULSE(0 1 300n)", "EXP(0 1 300n)"):
+            for opt, start, cap in [("", "0", 2e-7), (" UIC", "0", 2e-7), (" 1u 5n UIC", "1u", 1e-9)]:
+                deck = f"edge\nV1 out 0 {source}\n.tran 1u 10u{opt}\n.end\n"
+                lines = refine_tran(deck).splitlines()
+                self.assertEqual(lines[1], f"V1 out 0 {source}")
+                fields = lines[2].split()
+                self.assertEqual(fields[:4], [".tran", "1u", "10u", start])
+                self.assertAlmostEqual(float(fields[4]) / cap, 1)
+                self.assertEqual(fields[5:], ["UIC"] if opt.endswith("UIC") else [])
+
+    def traces(self, t, y, raw_t, raw_y):
+        for name in ("ng", "fine"):
+            np.savez(self.d / (name + ".npz"), t=t, y=y, raw_t=raw_t, raw_y=raw_y)
+            write(self.d / (name + ".json"), {"samples": len(t), "solve_s": 0.1, "raw": len(raw_t)})
+
+    def test_hidden_edges_and_tail(self):
+        from evaluate import trial
+        from flow import finalize
+
+        t = np.arange(1, 21) * self.c["h"]
+        a = dict(answer(), states=[], outputs=[{"name": "out", "expr": "0"}])
+        for edge in (0, 0.25, 20.25):
+            stop = 20.9 if edge > 20 else 20
+            write(self.d / "case.json", dict(self.c, stop=stop * self.c["h"]))
+            raw_t = np.unique(np.r_[0, t, np.array([edge, edge + 0.1, stop]) * self.c["h"]])
+            raw_y = np.zeros((len(raw_t), 1))
+            raw_y[np.argmin(abs(raw_t - edge * self.c["h"]))] = 5
+            self.traces(t, np.zeros((len(t), 1)), raw_t, raw_y)
+            row = trial(self.d, None, a)
+            self.assertNotEqual(row["status"], "verified")
+            self.assertEqual(row["error"]["max_V"], 5)
+            write(self.d / "base.json", {"fine": True})
+            write(self.d / "result.json", row)
+            finalize(self.d)
+            self.assertEqual(read(self.d / "model.ucmodel")["route"], "fine")
+
+    def test_equal_time_edges_and_delayed_start(self):
+        from evaluate import validation_grid
+
+        h = self.c["h"]
+        t = np.arange(2, 21) * h
+        raw_t = np.r_[0, 2, 3, 3, 3, 20] * h
+        raw_y = np.array([9, 0, 0, 5, 0, 0])[:, None]
+        self.traces(t, np.zeros((len(t), 1)), raw_t, raw_y)
+        grid, ref = validation_grid(self.d, dict(self.c, start=2 * h), 2)
+        self.assertEqual(grid[0], 2 * h)
+        self.assertEqual(grid[-1], self.c["stop"])
+        np.testing.assert_array_equal(ref[grid == 3 * h, 0], [0, 5, 0])
+        self.assertEqual(ref.max(), 5)
+
+    def test_adaptive_rmse_uses_time(self):
+        # A burst of extra samples at a constant level must not inflate its weight.
+        t = np.r_[0, 0.05, 0.5, 0.5, np.linspace(0.6, 1, 200)]
+        y = np.r_[np.zeros(3), np.ones(len(t) - 3)][:, None]
+        m = compare(y, np.zeros_like(y), ["out"], t)
+        self.assertAlmostEqual(m["worst_V"], np.sqrt(0.5))
+        self.assertEqual(m["first5_V"], 0)
+
+    def test_coarse_only_not_accepted(self):
+        from evaluate import trial
+        from flow import finalize
+        from report import group
+
+        t = np.arange(1, 21) * self.c["h"]
+        y = np.ones((len(t), 1))
+        for name in ("ng", "fine"):
+            np.savez(self.d / (name + ".npz"), t=t, y=y)
+            write(self.d / (name + ".json"), {"samples": len(t), "solve_s": 0.1})
+        a = dict(answer(), states=[], outputs=[{"name": "out", "expr": "1"}])
+        with self.assertRaisesRegex(ValueError, "adaptive"):
+            trial(self.d, None, a)
+        old = compare(y, y, ["out"])
+        write(self.d / "base.json", {"fine": True, "native": {"delegated": False, "error": old}})
+        write(self.d / "result.json", {"status": "verified", "error": old})
+        self.assertIsNone(finalize(self.d))
+        self.assertEqual(read(self.d / "model.ucmodel")["route"], "fine")
+        self.assertEqual(group(self.d)[0]["status"], "legacy grid")
+
+    def test_adaptive_fallback_replay(self):
+        from flow import finalize, run_local
+
+        t = np.arange(1, 21) * self.c["h"]
+        raw_t = np.r_[0, t[0] / 2, t]
+        y = np.zeros((len(t), 1))
+        raw_y = np.r_[0, 5, y[:, 0]][:, None]
+        self.traces(t, y, raw_t, raw_y)
+        write(self.d / "base.json", {"fine": True})
+        write(self.d / "result.json", {"status": "rejected"})
+        finalize(self.d)
+
+        def replay(folder, route):
+            np.savez(folder / "fine.npz", t=t, y=y, raw_t=raw_t, raw_y=raw_y)
+            write(folder / "fine.json", {"raw": len(raw_t)})
+
+        path = self.d / "model.ucmodel"
+        with patch("flow.reference", side_effect=replay):
+            grid, observed = run_local(path, self.root / "again", lambda msg: None)
+            np.testing.assert_array_equal(grid, raw_t)
+            np.testing.assert_array_equal(observed, raw_y)
+            legacy = read(path)
+            del legacy["grid"]
+            write(path, legacy)
+            grid, observed = run_local(path, self.root / "legacy", lambda msg: None)
+            np.testing.assert_array_equal(grid, t)
+            np.testing.assert_array_equal(observed, y)
+
+    def test_expression_off_grid_stop(self):
+        from evaluate import trial
+        from flow import finalize, run_local
+
+        h = self.c["h"]
+        end = 20.9 * h
+        t = np.arange(1, 21) * h
+        raw = np.r_[0, t, end]
+        self.traces(t, t[:, None], raw, raw[:, None])
+        a = dict(answer(), states=[], outputs=[{"name": "out", "expr": "t"}])
+        write(self.d / "case.json", dict(self.c, stop=end))
+        write(self.d / "answer-1.json", {"answer": a, "model": "test"})
+        write(self.d / "base.json", {"fine": True})
+        write(self.d / "result.json", dict(trial(self.d, None, a), attempt=1))
+        finalize(self.d)
+        grid, values = run_local(self.d / "model.ucmodel", self.root / "tail", lambda msg: None)
+        np.testing.assert_array_equal(grid, raw[1:])
+        np.testing.assert_array_equal(values[:, 0], grid)
+
+    def test_internal_steps_are_checked(self):
+        from evaluate import trial
+
+        t = np.arange(1, 21) * self.c["h"]
+        self.traces(t, np.ones((20, 1)), np.r_[0, t], np.ones((21, 1)))
+        write(self.d / "candidate.time.json", {"exit": 0, "seconds": 0})
+        write(
+            self.d / "candidate.json",
+            {"engine": "test", "vars": ["q0"], "initial": [1], "total_s": 0, "substeps": 4},
+        )
+        values = np.ones(80)
+        values[2] = 6
+        with patch("evaluate.command"):
+            values.tofile(self.d / "candidate.bin")
+            r = trial(self.d, None, answer(), substeps=4)
+            self.assertNotEqual(r["status"], "verified")
+            self.assertEqual(r["error"]["max_V"], 5)
+            values.fill(1)
+            values.tofile(self.d / "candidate.bin")
+            self.assertEqual(trial(self.d, None, answer(), substeps=4)["status"], "verified")
+            write(self.d / "case.json", dict(self.c, stop=20.9 * self.c["h"]))
+            self.traces(t, np.ones((20, 1)), np.r_[0, t, 20.9 * self.c["h"]], np.ones((22, 1)))
+            with self.assertRaisesRegex(ValueError, "TSTOP"):
+                trial(self.d, None, answer(), substeps=4)
+
     def test_output_stride(self):
         from evaluate import measurements
 
@@ -122,13 +275,11 @@ class Circuit(unittest.TestCase):
 
         t = np.arange(1, 21) * self.c["h"]
         y = np.ones((20, 1))
-        for name in ("ng", "fine"):
-            np.savez(self.d / (name + ".npz"), t=t, y=y)
-            write(self.d / (name + ".json"), {"samples": 20, "solve_s": 1})
+        self.traces(t, y, np.r_[0, t], np.ones((21, 1)))
         write(self.d / "base.json", {"fine": True})
         a = dict(answer(), states=[], outputs=[{"name": "out", "expr": "1"}])
         with patch("providers.codex", return_value=a):
-            evaluate(self.d, None)
+            checked = evaluate(self.d, None)
         self.assertIsNone(finalize(self.d))
         path = self.d / "model.ucmodel"
         self.assertEqual(read(path)["route"], "optimized")
@@ -146,7 +297,7 @@ class Circuit(unittest.TestCase):
         for delegated, route in [(True, "fine"), (False, "native")]:
             write(
                 self.d / "base.json",
-                {"fine": True, "native": {"delegated": delegated, "error": compare(y, y, ["out"])}},
+                {"fine": True, "native": {"delegated": delegated, "error": checked["error"]}},
             )
             finalize(self.d)
             self.assertEqual(read(path)["route"], route)
@@ -202,7 +353,16 @@ class Circuit(unittest.TestCase):
             model.ac(np.arange(10000))
 
     def test_refined_export(self):
-        write(self.d / "result.json", {"status": "verified", "variables": 1, "attempt": 1, "substeps": 4})
+        write(
+            self.d / "result.json",
+            {
+                "status": "verified",
+                "variables": 1,
+                "attempt": 1,
+                "substeps": 4,
+                "error": {"coverage": {"stop": self.c["stop"]}},
+            },
+        )
         write(self.d / "answer-1.json", {"model": SOL, "answer": answer()})
         Model(answer(), dict(self.c, substeps=4), self.d)
         rec = read(export(self.d))
@@ -295,6 +455,20 @@ class Circuit(unittest.TestCase):
             device_check(self.d, None, "native")
         self.assertEqual(read(self.d / "native_gpu.time.json")["exit"], 125)
 
+    def test_hidden_gpu_peak_excludes_speedup(self):
+        from report import group, summarize
+
+        y = np.ones((10, 1))
+        good = dict(compare(y, y, ["out"]), coverage={"start": 0, "stop": self.c["stop"], "substeps": 1})
+        bad = dict(good, uniform=[compare(2 * y, y, ["out"])])
+        write(self.d / "ng.json", {"samples": 10})
+        write(self.d / "result.json", {"status": "verified", "error": good, "solve_s": 1})
+        write(self.d / "native_gpu.metrics.json", {"solve_s": 1, "error": good})
+        for error, ok in [(bad, False), (good, True)]:
+            write(self.d / "candidate_gpu.metrics.json", {"solve_s": 0.1, "error": error})
+            row, _ = group(self.d)
+            self.assertEqual("gpu_verified" in summarize([row]), ok)
+
     def test_compare(self):
         y = np.zeros((100, 2))
         r = y.copy()
@@ -334,6 +508,16 @@ class Circuit(unittest.TestCase):
             write(self.d / "result.json", {"status": status, "variables": 1, "attempt": 1})
             self.assertIsNone(export(self.d))
         write(self.d / "result.json", {"status": "verified", "variables": 1, "attempt": 1})
+        self.assertIsNone(export(self.d))  # Old result with no inter-sample check.
+        write(
+            self.d / "result.json",
+            {
+                "status": "verified",
+                "variables": 1,
+                "attempt": 1,
+                "error": {"coverage": {"stop": self.c["stop"]}},
+            },
+        )
         rec = read(export(self.d))
         self.assertEqual(rec["kind"], "dae")
         self.assertEqual(rec["init_conditions"], {"q0": "1.0"})
@@ -347,9 +531,7 @@ class Circuit(unittest.TestCase):
 
     def test_outcome_and_report(self):
         t = np.arange(1, 21) * 1.0e-6
-        for key in ("ng", "fine"):
-            np.savez(self.d / (key + ".npz"), t=t, y=np.ones((20, 1)))
-            write(self.d / (key + ".json"), {"samples": 20, "solve_s": 0.1})
+        self.traces(t, np.ones((20, 1)), np.r_[0, t], np.ones((21, 1)))
         write(self.d / "ng.time.json", {"seconds": 0.2})
         a = {
             "status": "ok",

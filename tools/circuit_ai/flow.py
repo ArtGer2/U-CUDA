@@ -15,7 +15,9 @@ from evaluate import (
     accepted,
     benchmark_native,
     evaluate,
+    has_coverage,
     measurements,
+    raw_trace,
     recover,
     reference_arrays,
 )
@@ -50,6 +52,9 @@ def export(d, native_copy=False):
     # Only export a validated *transient* native model. Never overwrite a library system.
     c = read(d / "case.json")
     r = read(d / "result.json")
+    checked = read(d / "base.json").get("native", {}) if native_copy else r
+    if not has_coverage(c, checked.get("error", {})):
+        return None
     if not c["h"] or (
         not native_copy
         and (r["status"] != "verified" or not r.get("variables") or r.get("engine") == "expression")
@@ -118,7 +123,13 @@ def finalize(d):
         raise ValueError("Incomplete model baseline")
     model = {"version": 1, "case": c, "samples": len(t)}
     copy = None
-    if not c["noise"] and fine and r["status"] == "verified" and accepted(r["error"]):
+    if (
+        not c["noise"]
+        and fine
+        and r["status"] == "verified"
+        and has_coverage(c, r.get("error", {}))
+        and accepted(r["error"])
+    ):
         model.update(
             route="optimized",
             answer=read(d / f"answer-{r['attempt']}.json")["answer"],
@@ -126,12 +137,15 @@ def finalize(d):
         )
         if not c["h"]:
             model["frequencies"] = t.tolist()
+        elif c["count"] * c["h"] < c["stop"] * (1 - 1e-13):
+            model["include_stop"] = True
         copy = export(d)
     elif (
         not c["noise"]
         and fine
         and native_result
         and not native_result["delegated"]
+        and has_coverage(c, native_result["error"])
         and accepted(native_result["error"])
     ):
         model.update(route="native")
@@ -144,6 +158,8 @@ def finalize(d):
         if fine and not c["noise"]:
             route = "fine-gear" if (d / "fine-method.json").is_file() else "fine"
         model.update(route=route)
+        if c["h"]:
+            model["grid"] = "adaptive"
     write(dest, model)
     return copy
 
@@ -173,6 +189,9 @@ def run_local(path, d, notify=print):
             if not count <= c["count"] <= 3000000 or data["substeps"] not in (1, 2, 4, 8):
                 raise ValueError("Invalid grid")
             t = np.arange(c["count"] - count + 1, c["count"] + 1) * c["h"]
+            if data.get("include_stop"):
+                t = np.r_[t[t >= c["start"] - c["h"] * 1e-7], c["stop"]]
+                count = len(t)
         else:
             t = np.asarray(data["frequencies"], dtype=float)
         write(d / "case.json", c)
@@ -196,8 +215,13 @@ def run_local(path, d, notify=print):
                 raise ValueError("Native solver unavailable")
         else:
             reference(d, route)
-            with np.load(d / ("ng.npz" if route == "ng" else "fine.npz"), allow_pickle=False) as raw:
-                t, y = raw["t"], raw["y"]
+            tag = "ng" if route == "ng" else "fine"
+            if c["h"] and data.get("grid") == "adaptive":
+                t, y = raw_trace(d, tag, c)
+                count = len(t)
+            else:
+                with np.load(d / (tag + ".npz"), allow_pickle=False) as raw:
+                    t, y = raw["t"], raw["y"]
     if (
         t.shape != (count,)
         or y.shape != (count, len(c["nodes"]))

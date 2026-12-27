@@ -22,6 +22,29 @@ class Vec(C.Structure):
     ]
 
 
+def refine_tran(net):
+    """Reduce only TMAX. PULSE and EXP can inherit their time constants from TSTEP."""
+
+    def tighter(m):
+        fields = m[1].split()
+        uic = bool(fields) and fields[-1].lower() == "uic"
+        suffix = [fields.pop()] if uic else []
+        if not 2 <= len(fields) <= 4:
+            raise ValueError("Invalid .tran parameters")
+        step = number(fields[0])
+        maximum = number(fields[3]) if len(fields) == 4 else step
+        limit = min(step, maximum or step) / 5
+        if not np.isfinite(limit) or limit <= 0:
+            raise ValueError("Invalid .tran maximum step")
+        start = fields[2] if len(fields) >= 3 else "0"
+        return " ".join([".tran", *fields[:2], start, f"{limit:.16g}", *suffix])
+
+    refined, count = re.subn(r"(?im)^\.tran[ \t]+([^;\r\n$]+?)(?=[ \t]*(?:[;$]|\r?$))", tighter, net)
+    if count != 1:
+        raise ValueError("Expected one .tran analysis")
+    return refined
+
+
 def run(folder, stage):
     cfg = read(folder / "case.json")
     os.chdir(cfg["base"])
@@ -80,15 +103,7 @@ def run(folder, stage):
         stage = "fine"
     if stage == "fine":
         if cfg["h"]:
-
-            def tighter(m):
-                a = m[1].lower().split()
-                limit = min(cfg["h"], number(a[3]) if len(a) > 3 and a[3] != "uic" else cfg["h"]) / 5
-                return f".tran {limit:.16g} {cfg['stop']:.16g} {cfg['start']:.16g} {limit:.16g}" + (
-                    " uic" if "uic" in a else ""
-                )
-
-            net = re.sub(r"(?im)^\.tran\s+(.+)$", tighter, net)
+            net = refine_tran(net)
         net = re.sub(
             r"(?im)^\.end\s*$", ".options reltol=1e-7 vntol=1e-10 abstol=1e-14 chgtol=1e-18\n.end", net
         )
@@ -141,6 +156,7 @@ def run(folder, stage):
         y = np.stack([vec(n) for n in cfg["nodes"]], axis=1)
         if not np.isfinite(y).all():
             raise ValueError("nonfinite")
+        raw = {}
         if freq:
             last = number(re.search(r"(?im)^\.ac\s+.*$", net)[0].split()[4])
             if t[-1] < last * (1 - 1.0e-6):
@@ -151,12 +167,22 @@ def run(folder, stage):
                 raise ValueError("incomplete transient")
             grid = np.arange(1, cfg["count"] + 1) * cfg["h"]
             grid = grid[grid >= cfg["start"] - cfg["h"] * 1e-7]
-            if t[0] > grid[0] + cfg["h"] * 1e-7 and cfg["start"] > 0:
+            if len(grid) and t[0] > grid[0] + cfg["h"] * 1e-7 and cfg["start"] > 0:
                 grid = grid[grid >= t[0]]
-            if not len(grid) or t[0] > grid[0] + cfg["h"] * 1e-7:
+            if not len(grid):
+                grid = np.array([cfg["stop"]])
+            if t[0] > grid[0] + cfg["h"] * 1e-7:
                 raise ValueError("initial point missing")
+            if stage == "fine":
+                # INTERP or compressed output can remove the very edges this run must check.
+                card = re.search(r"(?im)^\.tran[ \t]+(.+)$", net)
+                limit = number(card[1].split()[3])
+                slack = max(limit * 1e-7, 16 * np.spacing(cfg["stop"]))
+                if max(t[0] - cfg["start"], np.diff(t).max()) > limit + slack:
+                    raise ValueError("ngspice did not retain the requested time resolution")
+            raw = {"raw_t": t, "raw_y": y}
             y = np.stack([np.interp(grid, t, x) for x in y.T], axis=1)
-        np.savez(folder / (stage + ".npz"), t=grid, y=y)
+        np.savez(folder / (stage + ".npz"), t=grid, y=y, **raw)
         write(
             folder / (stage + ".json"),
             {"solve_s": elapsed, "raw": len(t), "samples": len(grid), "last": float(t[-1])},

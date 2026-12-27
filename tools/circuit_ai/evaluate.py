@@ -30,7 +30,7 @@ def reference_arrays(d):
     return t, y, ref, fine
 
 
-def compare(y, r, nodes):
+def compare(y, r, nodes, times=None):
     if y.shape != r.shape or y.ndim != 2 or len(y) == 0 or y.shape[1] != len(nodes):
         raise ValueError("incomplete channels")
     if not (np.isfinite(y).all() and np.isfinite(r).all()):
@@ -39,8 +39,19 @@ def compare(y, r, nodes):
     levels = np.abs(r)
     p = max(1, len(e) // 20)
 
+    if times is not None:
+        # Adaptive points cluster around edges. Integrate over time, including the
+        # exact first-5% boundary, instead of giving each solver point equal weight.
+        boundary = times[0] + (times[-1] - times[0]) / 20
+        p = np.searchsorted(times, boundary, side="right")
+
     def rms(a):
-        return np.sqrt(np.mean(a * a, axis=0))
+        if times is None:
+            return np.sqrt(np.mean(a * a, axis=0))
+        span = times[: len(a)]
+        widths = np.diff(span)
+        weights = np.r_[widths, 0] + np.r_[0, widths]
+        return np.sqrt(weights @ (a * a) / (2 * (span[-1] - span[0])))
 
     with np.errstate(over="raise", invalid="raise"):
         full = rms(e)
@@ -98,7 +109,25 @@ def ac_response(d, c, meta, t):
     return np.stack([np.linalg.solve(J - 2j * np.pi * f * M, rhs) for f in t])
 
 
-def measurements(d, c, tag, t, model=None):
+def interpolate_steps(raw, initial, h, t, model, columns):
+    """Interpolate solved states only inside the trajectory. Evaluate explicit t expressions at t."""
+    if len(initial) != raw.shape[1] or t[0] < 0 or t[-1] > len(raw) * h * (1 + 1e-13):
+        raise ValueError("Solver trajectory does not cover the requested interval through TSTOP")
+    result = np.empty((len(t), len(columns) if model is None else len(model.outputs)))
+    initial = np.asarray(initial)
+    for start in range(0, len(t), 16384):
+        part = slice(start, start + 16384)
+        point = t[part] / h
+        right = np.clip(np.ceil(point).astype(int), 1, len(raw))
+        left = right - 1
+        x = raw[np.maximum(left - 1, 0)]
+        x[left == 0] = initial
+        x += (raw[right - 1] - x) * (point - left).clip(0, 1)[:, None]
+        result[part] = model.observe(t[part], x, False) if model is not None else x[:, columns]
+    return result
+
+
+def measurements(d, c, tag, t, model=None, *, interpolate=False):
     if model is not None and (not model.size or model.assignments or not c["h"]):
         meta = {
             "vars": ["q" + str(i) for i in range(model.size)],
@@ -120,7 +149,16 @@ def measurements(d, c, tag, t, model=None):
             steps = meta.get("substeps", 1)
             if steps not in (1, 2, 4, 8) or f.stat().st_size != c["count"] * steps * n * 8:
                 raise ValueError("unexpected byte count")
-            raw = np.memmap(f, mode="r", dtype="<f8", shape=(c["count"] * steps, n))[steps - 1 :: steps]
+            raw = np.memmap(f, mode="r", dtype="<f8", shape=(c["count"] * steps, n))
+            if interpolate:
+                if model is not None and meta["vars"] != ["q" + str(i) for i in range(model.size)]:
+                    raise ValueError("state order mismatch")
+                columns = []
+                if model is None:
+                    match = {k.lower(): v for k, v in meta["nodes"]}
+                    columns = [meta["vars"].index(match[n]) for n in c["nodes"]]
+                return interpolate_steps(raw, meta["initial"], c["h"] / steps, t, model, columns), meta
+            raw = raw[steps - 1 :: steps]
             ix = np.rint(t / c["h"]).astype(int) - 1
             if (
                 (ix < 0).any()
@@ -157,15 +195,94 @@ def measurements(d, c, tag, t, model=None):
     }
 
 
+def raw_trace(d, tag, c):
+    with np.load(d / (tag + ".npz"), allow_pickle=False) as dat:
+        if "raw_t" not in dat or "raw_y" not in dat:
+            raise ValueError("Missing adaptive ngspice samples. Recompute the reference.")
+        times, volts = dat["raw_t"], dat["raw_y"]
+    if (
+        times.ndim != 1
+        or len(times) < 2
+        or len(times) != read(d / (tag + ".json"))["raw"]
+        or volts.shape != (len(times), len(c["nodes"]))
+        or not np.isfinite(times).all()
+        or not np.isfinite(volts).all()
+        or np.any(np.diff(times) < 0)
+        or times[0] > c["start"] + c["h"]
+        or times[-1] < c["stop"] * (1 - 1e-13)
+    ):
+        raise ValueError("Incomplete adaptive ngspice trace")
+    return times, volts
+
+
+def validation_grid(d, c, steps):
+    """Keep every reference event and solver substep, including both ends of the observed interval."""
+    times, volts = raw_trace(d, "fine", c)
+    start = max(c["start"], times[0])
+    stop = c["stop"]
+    if start >= stop or steps not in (1, 2, 4, 8):
+        raise ValueError("Empty validation interval or invalid step count")
+    ticks = np.arange(1, c["count"] * steps + 1) * (c["h"] / steps)
+    ticks = ticks[(ticks >= start) & (ticks <= stop)]
+    keep = (times >= start) & (times <= stop)
+    grid = np.unique(np.r_[times[keep], ticks, start, start + (stop - start) / 20, stop])
+    # Keep both sides of simultaneous transitions. np.interp alone would select only the last.
+    repeated = np.any(np.diff(times) == 0)
+    if repeated:
+        index = np.searchsorted(grid, times[keep])
+        counts = np.bincount(index, minlength=len(grid))
+        grid = np.repeat(grid, np.maximum(1, counts))
+    ref = np.stack([np.interp(grid, times, v) for v in volts.T], axis=1)
+    if repeated:
+        ref[np.repeat(counts > 0, np.maximum(1, counts))] = volts[keep]
+    return grid, ref
+
+
+def validation_error(d, c, tag, x, ref, fine, model=None, steps=1):
+    sampled = compare(x, ref, c["nodes"])
+    if not c["h"] or not fine:
+        return sampled
+    grid, target = validation_grid(d, c, steps)
+    values, _ = measurements(d, c, tag, grid, model, interpolate=True)
+    metric = compare(values, target, c["nodes"], grid)
+    checks = [sampled]
+    if steps > 1:
+        ticks = np.arange(1, c["count"] * steps + 1) * (c["h"] / steps)
+        ix = np.searchsorted(grid, ticks[(ticks >= grid[0]) & (ticks <= grid[-1])], side="right") - 1
+        checks.append(compare(values[ix], target[ix], c["nodes"]))
+    metric.update(
+        coverage={"start": float(grid[0]), "stop": float(grid[-1]), "substeps": steps},
+        uniform=checks,
+    )
+    return metric
+
+
+def has_coverage(c, metric):
+    """Old transient reports contain only decimated samples. They cannot certify an export."""
+    return not c.get("h") or metric.get("coverage", {}).get("stop") == c["stop"]
+
+
+def normal_trace(d, c, grid):
+    times, volts = raw_trace(d, "ng", c)
+    return np.stack([np.interp(grid, times, v) for v in volts.T], axis=1)
+
+
 def benchmark_native(d):
     c = read(d / "case.json")
     t, y, ref, fine = reference_arrays(d)
     row = {"fine": fine, "ng": read(d / "ng.json"), "ng_wall": read(d / "ng.time.json")["seconds"]}
     if fine:
-        row["ng"]["error"] = compare(y, ref, c["nodes"])
+        if c["h"]:
+            grid, target = validation_grid(d, c, 1)
+            normal = normal_trace(d, c, grid)
+            row["ng"]["error"] = compare(normal, target, c["nodes"], grid)
+            del grid, target, normal
+        else:
+            row["ng"]["error"] = compare(y, ref, c["nodes"])
     try:
         x, meta = measurements(d, c, "native", t)
-        row["native"] = dict(meta, error=compare(x, ref, c["nodes"]), vs_ng=compare(x, y, c["nodes"]))
+        error = validation_error(d, c, "native", x, ref, fine and not meta["delegated"])
+        row["native"] = dict(meta, error=error, vs_ng=compare(x, y, c["nodes"]))
     except Exception as e:  # noqa: BLE001 - record failure and continue the independent run
         row["native_error"] = str(e)[:350]
     write(d / "base.json", row)
@@ -183,12 +300,12 @@ def trial(d, engine, a, tag="candidate", substeps=1):
     x, meta = measurements(d, c, tag, t, model)
     meta["wall_s"] += pre
     meta["substeps"] = substeps
-    metric = compare(x, ref, c["nodes"])
+    metric = validation_error(d, c, tag, x, ref, fine, model, substeps)
     vs_ng = compare(x, y, c["nodes"])
-    status = (
-        "verified" if metric["full"] and metric["short"] else "drift" if metric["short"] else "rejected"
-    )
-    if any(row["rms_delta_V"] > 0.01 + 0.1 * row["ref_peak_V"] for row in metric["channels"]):
+    checks = [metric, *metric.get("uniform", [])]
+    short = all(m["short"] for m in checks)
+    status = "verified" if accepted(metric) else "drift" if short else "rejected"
+    if any(row["rms_delta_V"] > 0.01 + 0.1 * row["ref_peak_V"] for m in checks for row in m["channels"]):
         status = "rejected"
     if c["noise"]:
         status = "stochastic"
@@ -196,7 +313,7 @@ def trial(d, engine, a, tag="candidate", substeps=1):
         status = "invalid input"
     if not fine and status == "verified":
         status = "single reference"
-    result = dict(meta, short=metric["short"], status=status, error=metric, vs_ng=vs_ng)
+    result = dict(meta, short=short, status=status, error=metric, vs_ng=vs_ng)
     if (d / "native.json").exists() and (d / "native.time.json").exists():
         try:
             u, _ = measurements(d, c, "native", t)
@@ -210,6 +327,7 @@ def accepted(metric):
     return (
         metric["short"]
         and metric["full"]
+        and all(accepted(m) for m in metric.get("uniform", []))
         and all(ch["rms_delta_V"] <= 0.01 + 0.1 * ch["ref_peak_V"] for ch in metric["channels"])
     )
 
@@ -222,7 +340,8 @@ def refinement_score(error):
             x["first5_V"] / (0.00002 + 0.001 * x["ref_peak_V"]),
             x["max_V"] / (0.001 + 0.05 * x["ref_peak_V"]),
         )
-        for x in error["channels"]
+        for m in [error, *error.get("uniform", [])]
+        for x in m["channels"]
     )
 
 

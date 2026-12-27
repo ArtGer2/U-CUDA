@@ -7,6 +7,7 @@ import sys
 from collections import Counter
 
 from cases import Path, read, write
+from evaluate import accepted, has_coverage
 
 STATUS = {
     "verified": "В допуске",
@@ -15,6 +16,7 @@ STATUS = {
     "stochastic": "Случайный сигнал",
     "invalid input": "Некорректный вход",
     "single reference": "Нет уточнения",
+    "legacy grid": "Нужна повторная проверка",
     "unsupported": "Модель не выведена",
     "no reference": "Нет расчёта ngspice",
     "failure": "Ошибка запуска",
@@ -39,6 +41,8 @@ def group(d):
     if not ng and not why and not c.get("negative"):
         status = "no reference"
     err = a.get("error", {})
+    if status == "verified" and not has_coverage(c, err):
+        status = "legacy grid"
 
     def val(m, metric="worst_V"):
         return m.get("error", {}).get(metric)
@@ -49,7 +53,16 @@ def group(d):
     good = status == "verified"
     alt = optional(d / "rodas4.metrics.json") or optional(d / "rodas4.time.json")
     cats = [optional(d / (n + "_gpu.metrics.json")) for n in ("native", "candidate")]
+    gpu_ok = [bool(m.get("error")) and has_coverage(c, m["error"]) and accepted(m["error"]) for m in cats]
     reasons = [x for x in [why, a.get("reason"), a.get("retry_error"), b.get("native_error")] if x]
+    if status == "legacy grid":
+        reasons.append("Старое сравнение пропускает точки между отсчётами. Запустите проверку заново.")
+    if err.get("coverage"):
+        span = err["coverage"]
+        reasons.append(f"Проверено {err['samples']} точек от {span['start']:.6g} до {span['stop']:.6g} с.")
+    for label, metrics, checked in zip(("U-CUDA", "ИИ"), cats, gpu_ok):
+        if metrics and not checked:
+            reasons.append(f"{label} CUDA · точность не подтверждена, время исключено из сводки ускорения.")
     for engine in ("native", "candidate"):
         log = d / (engine + "_gpu.log")
         if log.is_file() and "out of memory" in log.read_text(encoding="utf8", errors="replace").lower():
@@ -105,7 +118,7 @@ def group(d):
         "substeps": a.get("substeps"),
         "method": c.get("scheme", "Rodas4") if c.get("h") else "AC",
         "channels": len(c.get("nodes", [])),
-        "samples": ng.get("samples"),
+        "samples": err.get("samples", ng.get("samples")),
         "stop_s": c.get("stop"),
         "reference": "ngspice fine" if b.get("fine") else "ngspice" if ng else "-",
         "provider": responses[-1]["provider"] if responses else "",
@@ -140,6 +153,7 @@ def group(d):
         "ai_gpu_vs_cpu_V": cats[1].get("vs_cpu", {}).get("worst_V"),
         "export": next((x.name for x in d.glob("*.ucuda.json")), "") if good or route == "native" else "",
         "diagnostics": " ".join(reasons)[:750],
+        "gpu_pair_verified": all(gpu_ok),
     }
     channels = []
     for title, m in [
@@ -193,7 +207,7 @@ def summarize(rows):
         "gpu_pairs": sum(r["ai_gpu_s"] is not None and r["native_gpu_s"] is not None for r in rows),
     }
     verified = [r for r in rows if r["status"] == "verified"]
-    gpu = [r for r in verified if r["ai_gpu_s"] and r["native_gpu_s"]]
+    gpu = [r for r in verified if r["gpu_pair_verified"] and r["ai_gpu_s"] and r["native_gpu_s"]]
     if gpu:
         ratios = [r["native_gpu_s"] / r["ai_gpu_s"] for r in gpu]
         summary["gpu_verified"] = {
