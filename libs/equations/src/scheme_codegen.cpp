@@ -614,10 +614,13 @@ std::string dae_radau5(const System& s) {
         for (int k = 0; k < 3; ++k) o << (k ? ", " : "") << "(numb)" << fmtnum(C[k]);
         o << " };\n";
         // Этап 6: матрица 3N x 3N блочная (стадии связаны только через x-строки с ненулевым J) — разреженная
-        // LU по структуре; плотная (форма цикла) — только если план не построился.
+        // LU по структуре или плотная (форма цикла) для больших блоков и при отсутствии плана.
         SparseLu SL;
         bool sparse = false;
-        {
+        // The unrolled LU plan materializes the dense algebraic block.
+        // On large MNA systems this generates megabytes of assignments.
+        const bool large_block = 3 * (N - nx) >= 96;
+        if (!large_block) {
             std::vector<MatEntry> pat;
             std::vector<char> df((size_t)M, 0);
             for (int bi = 0; bi < 3; ++bi)
@@ -633,7 +636,7 @@ std::string dae_radau5(const System& s) {
                 }
             sparse = sparse_lu_build(pat, M, df, SL);
         }
-        o << "    numb Sv[" << N << "], W[" << M << "], Fs[" << M << "], Js[" << 3 * N * N << "], Rv[" << M << "], Wt[" << N << "];\n";
+        o << "    numb Sv[" << N << "], W[" << M << "], Fs[" << M << "], Js[" << 3 * N * N << (large_block ? "] = {}, Rv[" : "], Rv[") << M << "], Wt[" << N << "];\n";
         if (sparse) sparse_lu_decl(o, SL, M);
         o << "    numb Am[" << M * M << "];\n    int  piv[" << M << "];\n";
         o << "    const numb ntol  = a[" << nslot << "];\n";
@@ -641,7 +644,17 @@ std::string dae_radau5(const System& s) {
         o << "    const int  nfull = (int)a[" << nslot + 2 << "];\n";
         o << "    int it, bi, bj, l, m, ik, ir, ic, ip, sing, refresh;\n";
         o << "    numb mx, av, dgn, mlt, nrm, xx, prevn;\n";
-        if (ht) o << "    numb ucuda_ts = ucuda_t;\n";
+        // A failed Newton iterate is not a step. Keep X at the last accepted
+        // time and bisect only the failed part of the requested interval.
+        // Integer ticks keep both ends exact. Limit depth to 24 and total
+        // attempts to 4096 so a singular problem cannot hang a kernel.
+        o << "    const numb rd_h = h;\n";
+        if (ht) o << "    const numb rd_t = ucuda_t;\n";
+        o << "    const int rd_ticks = 1 << 24;\n    int rd_pos = 0, rd_len = rd_ticks, rd_trials = 0;\n";
+        o << "    while (rd_pos < rd_ticks) {\n";
+        o << "    const numb h = rd_h * ((numb)rd_len / (numb)rd_ticks);\n";
+        if (ht) o << "    const numb ucuda_t = rd_t + rd_h * ((numb)rd_pos / (numb)rd_ticks);\n"
+                     "    numb ucuda_ts = ucuda_t;\n";
         // множители нормы h^(k-1)
         for (int i = 0; i < N; ++i) {
             const std::string w = dae_norm_w(s, i);
@@ -729,6 +742,7 @@ std::string dae_radau5(const System& s) {
             for (int i = 0; i < N; ++i)
                 for (int j = 0; j < N; ++j) {
                     const std::string& d = JS[(size_t)i * N + j];
+                    if (large_block && d == "(numb)0.0") continue;
                     o << "        Js[" << i * N + j << "] = " << (d == "(numb)0.0" ? std::string("(numb)0.0") : "(" + d + ")") << ";\n";
                 }
             o << "        for (l = 0; l < " << N << "; l++) for (m = 0; m < " << N << "; m++) {\n";
@@ -827,6 +841,7 @@ std::string dae_radau5(const System& s) {
         for (int i = 0; i < N; ++i)
             for (int j = 0; j < N; ++j) {
                 const std::string& d = JS[(size_t)i * N + j];
+                if (large_block && d == "(numb)0.0") continue;
                 o << "                Js[bj * " << N * N << " + " << i * N + j << "] = "
                   << (d == "(numb)0.0" ? std::string("(numb)0.0") : "(" + d + ")") << ";\n";
             }
@@ -868,6 +883,7 @@ std::string dae_radau5(const System& s) {
         o << "                dgn = Am[ik * " << M << " + ik];\n";
         o << "                if (fabs(dgn) < (numb)1e-30) { sing = 1; break; }\n";   // 1e-300 в float — ноль
         o << "                for (ir = ik + 1; ir < " << M << "; ir++) {\n";
+        if (large_block) o << "                    if (Am[ir * " << M << " + ik] == (numb)0) continue;\n";
         o << "                    mlt = Am[ir * " << M << " + ik] / dgn; Am[ir * " << M << " + ik] = mlt;\n";
         o << "                    for (ic = ik + 1; ic < " << M << "; ic++) Am[ir * " << M << " + ic] -= mlt * Am[ik * " << M << " + ic];\n";
         o << "                }\n";
@@ -883,6 +899,13 @@ std::string dae_radau5(const System& s) {
         o << "            if (l < " << nx << ") Rv[ir] = W[ir] - X[l] - h * (RA[bi * 3] * Fs[l] + RA[bi * 3 + 1] * Fs["
           << N << " + l] + RA[bi * 3 + 2] * Fs[" << 2 * N << " + l]);\n";
         o << "            else Rv[ir] = Fs[ir];\n";
+        o << "        }\n";
+        // A small residual can coexist with noisy corrections to auxiliary
+        // derivatives (e.g. coupled inductors). Check the original equations
+        // before subdividing when the correction test stalls.
+        o << "        if (it + 1 == nmax && it > 0) {\n";
+        o << "            nrm = 0; for (ik = 0; ik < " << M << "; ++ik) nrm += Rv[ik] * Rv[ik];\n";
+        o << "            if (nrm < ntol * ntol) break;\n";
         o << "        }\n";
         // решение
         if (sparse) {
@@ -914,7 +937,16 @@ std::string dae_radau5(const System& s) {
         o << "        prevn = nrm;\n";
         o << "    }\n";
         o << "    }   /* !rd_done */\n";
+        o << "    const bool rd_failed = !rd_done && (sing || it >= nmax);\n";
+        o << "    if (++rd_trials > 4096 || (rd_failed && rd_len == 1)) {\n";
+        o << "        for (l = 0; l < " << N << "; l++) X[l] = (numb)nan(\"\");\n";
+        o << "        break;\n";
+        o << "    }\n";
+        o << "    if (rd_failed) { rd_len /= 2; continue; }\n";
         o << "    for (l = 0; l < " << N << "; l++) X[l] = W[" << 2 * N << " + l];\n";
+        o << "    rd_pos += rd_len;\n";
+        o << "    if (rd_pos % (rd_len * 2) == 0) rd_len *= 2;\n";
+        o << "    }\n";
         return o.str();
     }
 }

@@ -13,6 +13,19 @@ SPICE parsing and KiCad import. KiCad CLI invocation uses native Windows process
 support or the POSIX platform process API; imports never require GUI. Numerical
 regression and benchmark workloads cover fixed/adaptive/BDF and DAE paths.
 
+## KiCad transient analysis
+
+The strict `spice_import` entry point produces native DAEs. For Phase,
+`spice_import_for_phase` reads a missing `.tran` from the adjacent KiCad
+`.wbk` file. An explicit netlist analysis takes precedence.
+
+On Windows, Phase can use KiCad's `ngspice.dll` for switch and digital models
+and for explicit Gear integration or charge tolerance with coupled inductors.
+These snapshots expose node voltages on CPU only. The import summary identifies
+the engine. Explicit component simplifications keep the native importer.
+When the library is unavailable and native equations exist, check the import
+notes for ignored integration settings before relying on the trajectory.
+
 ## Dependencies and consumers
 
 Target `ucuda::numerics` depends on equations and privately on platform, dynamic loading, and threads. CUDA, analysis and application (`compute_services`, circuit import) consume it.

@@ -363,10 +363,32 @@ struct Subckt {
     std::map<std::string, Subckt> children;
 };
 
+// Phase can preserve SPICE integration controls which the fixed-step
+// native integrator cannot apply. Only inspect active, top-level cards.
+struct PhaseControls {
+    bool gear = false, charge_tol = false, coupled = false;
+
+    void observe(const Card& c, const std::string& k) {
+        if (k[0] == 'k') coupled = true;
+        if (k != ".option" && k != ".options") return;
+        const auto& t = c.tok;
+        for (size_t i = 1; i + 2 < t.size(); ++i) {
+            if (t[i+1] != "=") continue;
+            const auto key = lower(t[i]);
+            if (key == "method") gear = lower(t[i+2]) == "gear";
+            if (key == "chgtol") charge_tol = true;
+            i += 2;
+        }
+    }
+
+    bool required() const { return gear || (coupled && charge_tol); }
+};
+
 // Всё, что читает файл: подсхемы, модели, параметры, директивы. Общее для импорта в ДАУ
 // и для кругового теста.
 struct Deck {
     std::string title;
+    PhaseControls controls;
     std::vector<Card> top;                      // элементы верхнего уровня
     std::map<std::string, Subckt> subckts;      // ключ — имя в нижнем регистре
     std::map<std::string, Model> models;        // ключ — имя в нижнем регистре
@@ -425,6 +447,7 @@ struct Deck {
                 else open.back()->cards.push_back(c);
                 continue;
             }
+            controls.observe(c, k);
             if (k[0] == '.') { directive(c, k); continue; }
             top.push_back(c);
         }
@@ -2240,14 +2263,38 @@ struct Builder {
 
 }  // namespace
 
+template<class Apply>
+static void workbook_tran(const std::string& source, std::set<std::string>& paths, Apply apply) {
+    auto path = std::filesystem::u8path(source);
+    if (lower(path.extension().u8string()) != ".kicad_sch") return;
+    path.replace_extension(".wbk");
+    paths.insert(std::filesystem::absolute(path).u8string());
+    std::ifstream f(path);
+    std::string s;
+    while (std::getline(f, s)) {
+        const auto pos = lower(s).find("\".tran ");
+        if (pos == std::string::npos) continue;
+        const auto end = s.find('"', pos + 1);
+        if (end == std::string::npos) fail("invalid .tran in " + path.u8string());
+        // Workbooks store multiple commands and trailing newlines as JSON escapes.
+        const auto eol = s.find('\\', pos + 1);
+        const auto cards = read_cards(s.substr(pos + 1, std::min(eol, end) - pos - 1), false, nullptr);
+        if (!cards.empty()) apply(cards.front());
+        return;
+    }
+}
+
 static bool import_native(const std::string& netlist, const SpiceImportOptions& opt,
-                          SpiceImportResult& out, std::string* err, bool& candidate) {
+                          SpiceImportResult& out, std::string* err, bool& candidate, bool* prefer_spice = nullptr,
+                          const std::string& source = {}) {
     std::set<std::string> dependencies;
     try {
         Deck deck;
         deck.dependencies = &dependencies;
         deck.base_dir = opt.base_dir;
         deck.load(netlist, true);
+        if (!source.empty() && !deck.tstop)
+            workbook_tran(source, dependencies, [&](const Card& c) { deck.directive(c, ".tran"); });
         Builder b(opt, deck);
         Builder::Ctx top;
         top.scope = &deck.global;
@@ -2266,6 +2313,7 @@ static bool import_native(const std::string& netlist, const SpiceImportOptions& 
         if (b.xs.empty()) throw SpiceError("the circuit has no capacitors or inductors - nothing to integrate");
         out = SpiceImportResult{};
         b.finish(out);
+        if (prefer_spice) *prefer_spice = deck.controls.required();
         out.dependencies.assign(dependencies.begin(), dependencies.end());
         return true;
     } catch (const std::exception& e) {
@@ -2282,8 +2330,8 @@ bool spice_import(const std::string& netlist, const SpiceImportOptions& opt,
     return import_native(netlist, opt, out, err, candidate);
 }
 
-// Phase-only route for devices without a native stamp. The snapshot contains
-// circuit cards, never interpreter commands or unresolved .include files.
+// Phase can delegate devices or integration controls to KiCad. The snapshot
+// contains circuit cards, never interpreter commands or unresolved includes.
 // Validate again on Run since a saved library can come from another machine.
 namespace {
 struct PhaseDeck {
@@ -2293,7 +2341,9 @@ struct PhaseDeck {
     std::vector<std::string> vars;
     int depth = 0;
     double max_step = 0;
+    std::string step_token, stop_token, max_token;
     bool supported = false;
+    PhaseControls controls;
 
     void terminals(const Card& card) {
         const auto& t = card.tok;
@@ -2327,15 +2377,26 @@ struct PhaseDeck {
         if (!timing.ignored.empty() || (timing.uic && lower(t.back()) != "uic") ||
             (timing.has_tstart && eval_value(t[3], timing.global) != 0.))
             fail("Phase requires .tran TSTEP TSTOP [0 [TMAX]] [UIC]");
+        step_token = t[1];
+        stop_token = t[2];
         if (timing.has_tmax) {
+            max_token = t[4];
             max_step = eval_value(t[4], timing.global);
             if (!(max_step > 0 && std::isfinite(max_step))) fail("invalid .tran TMAX");
         }
     }
 
     std::string command(double h, double end) const {
-        return ".tran " + fmt_short(h) + " " + fmt_short(end)
-            + (max_step ? " 0 " + fmt_short(max_step) : "") + (timing.uic ? " uic" : "");
+        // Preserve the original SPICE scaling and rounding on an unchanged
+        // grid. Even 100n vs 1e-07 can change adaptive steps in an oscillator.
+        auto number = [](const std::string& token, double value) {
+            size_t pos = 0;
+            double v = 0;
+            return read_number(token, pos, v) && pos == token.size() && v == value
+                ? token : fmt_short(value);
+        };
+        return ".tran " + number(step_token, h) + " " + number(stop_token, end)
+            + (max_step ? " 0 " + number(max_token, max_step) : "") + (timing.uic ? " uic" : "");
     }
 
     void load(const std::string& text, const std::filesystem::path& dir, bool saved, int level = 0) {
@@ -2363,8 +2424,12 @@ struct PhaseDeck {
             if (k == ".tran") { tran(c); continue; }
             if (c.text.find_first_of("\r\n\0", 0, 3) != std::string::npos ||
                 lower(c.text.substr(0, k.size())) != k) fail("invalid SPICE card");
-            if (k == ".subckt") ++depth;
-            else if (k == ".ends") { if (--depth < 0) fail("unexpected .ends"); }
+            if (!depth) controls.observe(c, k);
+            if (depth && lower(c.text).find("pwr(") != std::string::npos) sim.pspice = true;
+            if (k == ".subckt") {
+                if (lower(c.text).find("params:") != std::string::npos) sim.pspice = true;
+                ++depth;
+            } else if (k == ".ends") { if (--depth < 0) fail("unexpected .ends"); }
             else if (k == ".model" && t.size() >= 3) {
                 const auto model = lower(t[2]);
                 if (model == "vswitch") sim.pspice = true;
@@ -2390,25 +2455,8 @@ struct PhaseDeck {
             sim.cards.push_back(c.text);
         }
         if (control) fail("unterminated .control");
-        if (!level && (depth || vars.empty() || !supported)) fail("missing model, terminals or .ends");
-    }
-
-    void workbook(const std::string& source) {
-        auto path = std::filesystem::u8path(source);
-        if (timing.tstop || lower(path.extension().u8string()) != ".kicad_sch") return;
-        path.replace_extension(".wbk");
-        paths.insert(std::filesystem::absolute(path).u8string());
-        std::ifstream f(path);
-        std::string s;
-        while (std::getline(f, s)) {
-            const auto pos = lower(s).find("\".tran ");
-            if (pos == std::string::npos) continue;
-            const auto end = s.find('"', pos + 1);
-            if (end == std::string::npos) fail("invalid .tran in " + path.u8string());
-            const auto cards = read_cards(s.substr(pos + 1, end - pos - 1), false, nullptr);
-            if (!cards.empty()) tran(cards.front());
-            return;
-        }
+        if (!level && (depth || vars.empty() || (!supported && !controls.required())))
+            fail("missing model, terminals or .ends");
     }
 };
 }
@@ -2416,9 +2464,11 @@ struct PhaseDeck {
 bool spice_import_for_phase(const std::string& netlist, const SpiceImportOptions& opt,
                             const std::string& source, SpiceImportResult& out, std::string* err) {
     std::string why;
-    bool candidate = false;
-    if (import_native(netlist, opt, out, &why, candidate)) return true;
-    if (!candidate || opt.ideal_opamps || opt.no_junction_caps || opt.ideal_diodes || opt.ideal_bjts) {
+    bool candidate = false, prefer_spice = false;
+    const bool native = import_native(netlist, opt, out, &why, candidate, &prefer_spice, source);
+    const bool simplified = opt.ideal_opamps || opt.no_junction_caps || opt.ideal_diodes || opt.ideal_bjts;
+    if (native && (!prefer_spice || simplified)) return true;
+    if (!native && (!candidate || simplified)) {
         if (err) *err = why;
         return false;
     }
@@ -2426,7 +2476,9 @@ bool spice_import_for_phase(const std::string& netlist, const SpiceImportOptions
     try {
         if (!spice_detail::engine_available()) fail("KiCad ngspice.dll unavailable");
         deck.load(netlist, std::filesystem::u8path(opt.base_dir), false);
-        deck.workbook(source);
+        if (!deck.timing.tstop)
+            workbook_tran(source, deck.paths, [&](const Card& c) { deck.tran(c); });
+        if (native && !deck.timing.tstop) return true;
         SpiceImportResult r;
         r.title = deck.timing.title;
         r.ngspice = true;
@@ -2446,11 +2498,18 @@ bool spice_import_for_phase(const std::string& netlist, const SpiceImportOptions
         }
         r.dependencies.assign(deck.paths.begin(), deck.paths.end());
         r.summary = "KiCad ngspice (CPU), Phase only: " + std::to_string(deck.vars.size()) + " node voltages";
-        r.notes.push_back("Native DAE unavailable: " + why);
+        if (native)
+            r.notes.push_back("Using ngspice for SPICE integration settings: " +
+                              std::string(deck.controls.gear ? "method=gear" : "chgtol with coupled inductors"));
+        else r.notes.push_back("Native DAE unavailable: " + why);
         out = std::move(r);
         return true;
     } catch (const std::exception& e) {
         out.dependencies.insert(out.dependencies.end(), deck.paths.begin(), deck.paths.end());
+        if (native) {
+            out.notes.push_back(std::string("Native DAE ignores SPICE integration settings: ") + e.what());
+            return true;
+        }
         if (err) *err = why + ". ngspice: " + e.what();
         return false;
     }

@@ -125,6 +125,17 @@ static void session_tests() {
 }
 
 static void numerical_tests(bool gpu) {
+    {
+        System singular;
+        singular.vars = {"x", "z"};
+        singular.rhs = {"z", "z^2+1"};
+        singular.dae_nx = 1;
+        KrsCpuStep step;
+        compile(step, codegen_dae_scheme(singular, DaeScheme::Radau5), 2, 1);
+        double x[] = {0., 0.}, a[] = {.5, 4., 1e-12, 6., 1.};
+        step.fn()(x, a, 1.);
+        require(!std::isfinite(x[0]) && !std::isfinite(x[1]), "Radau accepted a singular step");
+    }
     System sys; sys.vars={"x","y"}; sys.rhs={"-x","-2*y"};
     const double initial[]={1,1}, params[]={0.5,4,1e-12,25,0};
     SystemEvaluator evaluator(sys);

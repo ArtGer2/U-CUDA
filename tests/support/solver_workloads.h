@@ -23,7 +23,7 @@ class SolverWorkload {
     PhaseAdaptiveRequest ad_;
     BdfGpuRequest bdf_;
     BdfSettings settings_;
-    bool pendulum_ = false;
+    bool pendulum_ = false, retry_ = false;
 public:
     SolverWorkload(std::string name, bool gpu) : name_(std::move(name)), gpu_(gpu) {
         sys_.vars = {"x", "y"}; sys_.rhs = {"-x", "-2*y"};
@@ -51,10 +51,29 @@ public:
             bdf_.t_rec = .1; bdf_.dt = .001; bdf_.total = 101; bdf_.max_pts = 101;
         } else {
             DaeScheme method;
-            if (!dae_scheme_from_name(name_, &method)) throw std::runtime_error("Unknown DAE method");
+            retry_ = name_ == "DAE Radau retry" || name_ == "DAE Radau block";
+            if (retry_) method = DaeScheme::Radau5;
+            else if (!dae_scheme_from_name(name_, &method)) throw std::runtime_error("Unknown DAE method");
             const bool ggl = method == DaeScheme::BDF1GGL || method == DaeScheme::Radau5GGL;
             pendulum_ = ggl || method == DaeScheme::CDIndex2;
-            if (pendulum_) {
+            if (retry_) {
+                // z + z^3 is strictly increasing, hence z = 10000t, x = 5000t^2.
+                // Six iterations cannot solve the first coarse step in one attempt.
+                // Repeat with 32 algebraic rows to exercise the loop-based LU.
+                sys_.vars = {"x", "z"};
+                sys_.rhs = {"z", "z+z^3-10000*t-(10000*t)^3"};
+                sys_.dae_nx = 1;
+                if (name_ == "DAE Radau block") {
+                    for (int i = 1; i < 32; ++i) {
+                        auto v = "z" + std::to_string(i);
+                        sys_.rhs.push_back(v + "-" + sys_.vars.back());
+                        sys_.vars.push_back(v);
+                    }
+                    sys_.rhs.front() = sys_.vars.back();
+                }
+                ic_.assign(sys_.vars.size(), 0.);
+                a_ = {.5, 4, 1e-12, 6, 1};
+            } else if (pendulum_) {
                 const auto equation = std::string("x'=u\ny'=v\nu'=-lam*x\nv'=-lam*y-g\n0=")
                     + (ggl ? "x^2+y^2-L^2" : "x*u+y*v");
                 sys_ = parse_dae(equation, "x,y,u,v", "lam", "L,g", ggl ? "" : "lam=2").as_codegen_system();
@@ -114,7 +133,11 @@ public:
             if (y.size() != ic_.size()) throw std::runtime_error("Solver state shape changed");
             for (double v : y) if (!std::isfinite(v)) throw std::runtime_error("Non-finite solver result");
             const double t = .001 * i;
-            if (pendulum_) {
+            if (retry_) {
+                if (std::abs(y[0] - 5000*t*t) > 1e-9) throw std::runtime_error("Radau step time mismatch");
+                for (size_t j = 1; j < y.size(); ++j)
+                    if (std::abs(y[j] - 10000*t) > 1e-9) throw std::runtime_error("Radau constraint residual");
+            } else if (pendulum_) {
                 if (std::fabs(y[0]*y[0]+y[1]*y[1]-1) > 2e-4 || std::fabs(y[0]*y[2]+y[1]*y[3]) > 2e-4)
                     throw std::runtime_error("Pendulum constraint residual");
             } else if (name_.rfind("DAE ", 0) == 0) {
@@ -127,6 +150,8 @@ public:
 };
 inline std::vector<std::string> solver_cases() {
     auto cases = dae_scheme_names();
+    cases.emplace_back("DAE Radau retry");
+    cases.emplace_back("DAE Radau block");
     for (const char* name : {"RK45", "DOPRI78", "DOPRI78 (legacy)", "DOP853", "GBS 2-4", "GBS 2-4-6", "GBS 2-4-6-8", "GBS 2-4-6-8-10", "GBS 2-4-6-8-10-12"})
         cases.push_back(std::string("adaptive_") + name);
     for (int order = 1; order <= 5; ++order) {

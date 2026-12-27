@@ -44,6 +44,26 @@ the corresponding linux-release preset. Missing GPU, required results or
 baseline fails the overall check. Missing KiCad/ngspice is an explicitly
 reported optional external skip, separate from computation validation.
 
+## KiCad transient checks
+
+With KiCad 10 on Windows, `upstream_spice` exercises import, snapshot reload and
+CPU Phase. It runs the LM317 example to 500 ms with Radau IIA. The six KiCad
+ngspice examples use a short interval by default. To check the original stop
+times, run the following in a Release build with the installed simulation demos.
+
+```powershell
+$env:UCUDA_FULL_KICAD = '1'
+ctest --preset windows-release -R '^upstream_spice$' --output-on-failure -V
+Remove-Item Env:UCUDA_FULL_KICAD
+```
+
+Check the output for each example. Missing KiCad, ngspice or demo files can
+leave individual cases untested. The full run checks the output grid and
+terminal voltages of Royer and HV against reference values from ngspice 47.
+In this mode both use ngspice on the CPU. The `DAE_Radau_retry` and
+`DAE_Radau_block` cases in the solver matrix check the native CPU and GPU
+paths against an analytic solution and also run as benchmarks.
+
 ## Small CUBA regression
 
 `neural_cuba_oracle` and `neural_cuba_gpu` are included in the regression/all
