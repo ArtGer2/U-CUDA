@@ -38,6 +38,11 @@ foreach(input IN LISTS runtime_headers)
     file(WRITE "${destination}/kernels/${name}" "${content}")
 endforeach()
 file(COPY "${source_root}/tools/ocr/ocr_server.py" DESTINATION "${destination}")
+if(with_circuit_ai)
+    file(COPY "${source_root}/tools/circuit_ai" DESTINATION "${destination}"
+        FILES_MATCHING PATTERN "*.py" PATTERN "test_*.py" EXCLUDE PATTERN "__pycache__" EXCLUDE
+        PATTERN ".ruff_cache" EXCLUDE)
+endif()
 file(COPY "${source_root}/resources/library_template" DESTINATION "${destination}")
 file(COPY "${source_root}/resources/fonts/" DESTINATION "${destination}/fonts"
      FILES_MATCHING PATTERN "*.otf" PATTERN "*.ttf" PATTERN "OFL.txt")

@@ -42,6 +42,8 @@
 #include <string>
 #include <cstdio>
 #include <future>
+#include <fstream>
+#include <stdexcept>
 #include <filesystem>
 #include <algorithm>
 #include <cstring>
@@ -587,6 +589,49 @@ static std::string pick_save_csv_file_win() {
     return com_file_dialog(true, f, 2, L"csv");
 }
 
+#ifdef U_CUDA_CIRCUIT_AI
+// Optional external circuit compiler. Arguments contain paths only.
+static std::string launch_circuit_ai(const std::string& input) {
+    namespace fs = std::filesystem;
+    const auto base = fs::u8path(exe_dir());
+    const auto script = base / "circuit_ai" / "panel.py";
+    if (!fs::is_regular_file(script) || !fs::is_regular_file(base / "ucuda_circuit_worker.exe"))
+        return "Circuit AI is not installed. Build the Windows CMake target with U_CUDA_CIRCUIT_AI=ON.";
+    std::wstring paths(32768, L'\0'), python(32768, L'\0');
+    DWORD len = GetEnvironmentVariableW(L"PATH", paths.data(), static_cast<DWORD>(paths.size()));
+    if (len == 0 || len >= paths.size()) return "Unable to locate Python on PATH.";
+    len = SearchPathW(paths.c_str(), L"pythonw.exe", nullptr, static_cast<DWORD>(python.size()), python.data(), nullptr);
+    if (!len || len >= python.size()) return "Install Python 3, Tk and NumPy, and add Python to PATH.";
+    python.resize(len);
+    std::wstring command = L"\"" + python + L"\" -E -s \"" + script.wstring() + L"\"";
+    if (!input.empty()) {
+        auto src = fs::absolute(fs::u8path(input)).wstring();
+        if (src.find(L'"') != std::wstring::npos || !fs::is_regular_file(src)) return "Choose a circuit file first.";
+        command += L" \"" + src + L"\"";
+    }
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(python.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                        nullptr, base.c_str(), &si, &pi)) return "Failed to launch the Circuit AI panel.";
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return {};
+}
+
+static std::string open_circuit_ai_copy() {
+    static const COMDLG_FILTERSPEC types[] = { { L"Validated U-CUDA model", L"*.ucuda.json" } };
+    auto path = com_file_dialog(false, types, 1, nullptr);
+    if (path.empty()) return {};
+    std::ifstream in(std::filesystem::u8path(path), std::ios::binary | std::ios::ate);
+    if (!in || in.tellg() <= 0 || in.tellg() > 262144) throw std::runtime_error("Invalid model size.");
+    std::string text(static_cast<size_t>(in.tellg()), '\0');
+    in.seekg(0);
+    if (!in.read(text.data(), static_cast<std::streamsize>(text.size()))) throw std::runtime_error("Cannot read model.");
+    return text;
+}
+#endif
+
 // Диалог открытия текстового файла: таблица коэффициентов композиции в
 // конструкторе схем. Расширения перечислены те, в которых такие таблицы
 // обычно и лежат; "All files" оставлен, потому что у выписанной из статьи
@@ -712,6 +757,10 @@ int main(int argc, char** argv) {
     cb.pick_save_file_netlist = pick_save_netlist_file_win;
     cb.pick_open_file_text = pick_open_text_file_win;
     cb.pick_open_file_circuit = pick_open_circuit_file_win;
+#if defined(_WIN32) && defined(U_CUDA_CIRCUIT_AI)
+    cb.open_circuit_ai = launch_circuit_ai;
+    cb.read_circuit_ai_copy = open_circuit_ai_copy;
+#endif
 #ifdef UCUDA_UI_TESTS
     if (ui_test::active()) {
         // A native dialog would block the Test Engine: scripted answers instead (file_dialog).

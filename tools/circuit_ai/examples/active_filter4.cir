@@ -1,0 +1,20 @@
+Two loaded active sections, component tolerances and DC input bias
+.include "ad8051.lib"
+Vpos vp 0 DC 10
+Vneg 0 vn DC 10
+Vin in 0 DC 0.125 AC 1
+R1 in x 1.1k
+R2 x u 1.3k
+C1 x mid 82n
+C2 u 0 47n
+X1 u mid vp vn mid AD8051
+R3 mid z 2k
+R4 z w 1.5k
+C3 z out 120n
+C4 w 0 33n
+X2 w out vp vn out AD8051
+R5 out 0 1.8k
+C5 out 0 82p
+.ac dec 20 1 1Meg
+.save v(mid) v(out) v(u) v(w)
+.end

@@ -1,4 +1,5 @@
 file(GLOB_RECURSE UC_RUNTIME_INPUTS CONFIGURE_DEPENDS
+    "${PROJECT_SOURCE_DIR}/tools/circuit_ai/*.py"
     "${PROJECT_SOURCE_DIR}/resources/kernels/*.cu"
     "${PROJECT_SOURCE_DIR}/resources/kernels/*.h"
     "${PROJECT_SOURCE_DIR}/resources/kernels/*.cuh"
@@ -11,7 +12,7 @@ function(ucuda_runtime target)
     set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
     set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS ${UC_RUNTIME_INPUTS} "${PROJECT_SOURCE_DIR}/cmake/PackRuntime.cmake")
     add_custom_command(TARGET ${target} POST_BUILD
-        COMMAND ${CMAKE_COMMAND} "-Dsource_root=${PROJECT_SOURCE_DIR}" "-Ddestination=$<TARGET_FILE_DIR:${target}>" -P "${PROJECT_SOURCE_DIR}/cmake/PackRuntime.cmake"
+        COMMAND ${CMAKE_COMMAND} "-Dsource_root=${PROJECT_SOURCE_DIR}" "-Dwith_circuit_ai=${U_CUDA_CIRCUIT_AI}" "-Ddestination=$<TARGET_FILE_DIR:${target}>" -P "${PROJECT_SOURCE_DIR}/cmake/PackRuntime.cmake"
         VERBATIM)
     if(WIN32)
         file(GLOB cuda_runtime_dlls

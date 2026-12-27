@@ -2,6 +2,8 @@
 
 Tools are auxiliary programs that are not linked into C++ targets. Currently [ocr](ocr/README.md) contains the optional Python recognition server and its pinned environment. Runtime packaging copies the server beside executables; Python packages are installed separately.
 
+[Circuit AI](circuit_ai/README.md) contains the optional Windows UI, validation pipeline and C++ numeric worker for deriving and comparing models of KiCad / SPICE circuits.
+
 ## Code graph (graphify)
 
 `graphify-out/` holds the repository code graph (`graph.json`, `GRAPH_REPORT.md`, `graph.html`) and is committed. After any change to the project structure (files added, moved or deleted, new modules), rebuild it and commit it together with that change:

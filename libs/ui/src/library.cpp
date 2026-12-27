@@ -145,6 +145,36 @@ void draw_library_editor(AppModel& model, SystemLibrary& lib,
                 }
             }
             ImGui::EndDisabled();
+            if (cb.open_circuit_ai && cb.read_circuit_ai_copy) {
+                try {
+                    if (ImGui::Button("AI optimize...##dae_circuit"))
+                        cst.circuit_error = cb.open_circuit_ai(buf.circuit_source);
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Open the optional optimizer. Choose a provider and review the circuit before sending.");
+                    ImGui::SameLine();
+                    if (ImGui::Button("Import AI copy...##dae_circuit")) {
+                        const std::string text = cb.read_circuit_ai_copy();
+                        if (!text.empty()) {
+                            const auto rec = record_from_json(text);
+                            if (!rec.is_dae || rec.mode != "Plain" || !rec.circuit_source.empty() ||
+                                rec.circuit_ngspice || rec.use_aux_funcs || rec.plain_text.empty() ||
+                                rec.note.rfind("Circuit AI / ", 0) != 0)
+                                throw std::runtime_error("Select a validated *.ucuda.json file.");
+                            SystemEditor draft([](const std::vector<unsigned char>&) { return std::string{}; });
+                            draft.from_record(rec);
+                            if (!draft.generate()) throw std::runtime_error(draft.error_message);
+                            const auto name = lib.save_copy(draft.to_record());
+                            invalidate_library_cache();
+                            cst.circuit_report = "Saved optimized model as '" + name + "'. Original unchanged.";
+                            cst.circuit_error.clear();
+                        }
+                    }
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Choose a validated model and save a separate copy in the library.");
+                } catch (const std::exception& e) {
+                    cst.circuit_error = std::string("Circuit AI: ") + e.what();
+                }
+            }
             if (!buf.circuit_source.empty() && cst.circuit_watch) {
                 const double now = ImGui::GetTime();
                 if (now - cst.circuit_poll_t > 1.0) {
