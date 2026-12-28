@@ -18,6 +18,7 @@ FUNCS = {
     "log": np.log,
     "floor": np.floor,
     "tanh": np.tanh,
+    "atan": np.arctan,
     "min": np.minimum,
     "max": np.maximum,
 }
@@ -60,7 +61,9 @@ def walk(node, env, render=True, depth=0):
     if isinstance(node, ast.Constant):
         v = scalar(node.value)
         return np.format_float_positional(v, trim="-") if render else v
-    if isinstance(node, ast.Name) and node.id in env:
+    if isinstance(node, ast.Name):
+        if node.id not in env:
+            raise ValueError("undefined name: " + node.id[:60])
         return env[node.id]
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
         a = child(node.operand)

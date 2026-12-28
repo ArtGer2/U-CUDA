@@ -23,7 +23,7 @@ from evaluate import (
 )
 from gpu import device_check
 from jobs import command, native, reference, strict_reference
-from providers import SOL
+from providers import OLLAMA_DAE_MODEL, OLLAMA_MODEL, OLLAMA_PROVIDERS, REDUCERS, SOL
 
 
 def executable():
@@ -68,8 +68,9 @@ def export(d, native_copy=False):
         a = read(d / f"answer-{r['attempt']}.json")
         system = read(d / "system.json")
     safe_name = re.sub(r"[^A-Za-z0-9а-яА-ЯёЁ_.-]+", "_", c["name"])[:64]
+    prefix = "Reduced " if a.get("provider") in REDUCERS else "AI "
     rec = {
-        "name": ("Native " if native_copy else "AI ") + safe_name,
+        "name": ("Native " if native_copy else prefix) + safe_name,
         "kind": "dae",
         "mode": "Plain",
         "plain_text": system["equations"],
@@ -93,7 +94,7 @@ def export(d, native_copy=False):
 
 
 ROUTES = {
-    "optimized": "формулы ИИ",
+    "optimized": "проверенные формулы",
     "native": "уравнения U-CUDA",
     "ng": "ngspice",
     "fine": "уточнённый ngspice",
@@ -294,6 +295,8 @@ def process(
         except RuntimeError as err:
             notify(str(err))
             benchmark_native(d)
+    if provider == "reduce":
+        attempts = 1
     stage("Проверка сохранённой модели" if cache else "Вывод уравнений и проверка модели")
     if cache:
         for i in range(1, attempts + 1):
@@ -359,8 +362,11 @@ def main():
     parser.add_argument("--pspice", action="store_true")
     parser.add_argument("--out", type=Path, default=defaults())
     parser.add_argument("--model")
-    parser.add_argument("--provider", choices=["codex", "openai", "anthropic", "claude"], default="codex")
+    parser.add_argument(
+        "--provider", choices=["codex", "openai", "anthropic", "claude", "ollama", *REDUCERS], default="codex"
+    )
     parser.add_argument("--gpu", action="store_true")
+    parser.add_argument("--ask-token", action="store_true", help="Prompt for a local Ollama bearer token")
     parser.add_argument("--replay", type=Path, help="previous results, no model requests")
     parser.add_argument("--attempts", type=int, choices=[1, 2, 3], default=2)
     a = parser.parse_args()
@@ -375,8 +381,21 @@ def main():
     if not a.model:
         if a.provider in ("openai", "anthropic"):
             parser.error("Specify --model")
-        a.model = SOL if a.provider == "codex" else "sonnet"
-    key = getpass.getpass("API key: ") if a.provider in ("openai", "anthropic") and not a.replay else ""
+        a.model = {
+            "codex": SOL,
+            "ollama": OLLAMA_MODEL,
+            "ollama-dae": OLLAMA_DAE_MODEL,
+            "reduce": "native-order",
+            "claude": "sonnet",
+        }[a.provider]
+    if a.ask_token and a.provider not in OLLAMA_PROVIDERS:
+        parser.error("--ask-token requires --provider ollama or ollama-dae")
+    key = ""
+    if not a.replay:
+        if a.ask_token:
+            key = getpass.getpass("Ollama token: ").strip()
+        elif a.provider in ("openai", "anthropic"):
+            key = getpass.getpass("API key: ")
     src = a.source.resolve()
     out = result_dir(a.out.resolve(), src.stem)
     names, batch = inventory(src)

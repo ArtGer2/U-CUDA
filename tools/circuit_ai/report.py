@@ -60,7 +60,7 @@ def group(d):
     if err.get("coverage"):
         span = err["coverage"]
         reasons.append(f"Проверено {err['samples']} точек от {span['start']:.6g} до {span['stop']:.6g} с.")
-    for label, metrics, checked in zip(("U-CUDA", "ИИ"), cats, gpu_ok):
+    for label, metrics, checked in zip(("U-CUDA", "Кандидат"), cats, gpu_ok):
         if metrics and not checked:
             reasons.append(f"{label} CUDA · точность не подтверждена, время исключено из сводки ускорения.")
     for engine in ("native", "candidate"):
@@ -294,15 +294,16 @@ def render(out):
                 link(d, "signals.html", "Графики"),
                 link(d, "input.cir", "Схема"),
                 link(d, "expanded.cir", "Раскрытие"),
-                link(d, "system.json", "Уравнения ИИ"),
+                link(d, "system.json", "Проверяемые уравнения"),
                 link(d, "native-system.json", "Уравнения U-CUDA"),
                 link(d, "result.json", "Проверка"),
                 link(d, "base.json", "Исходная модель"),
                 link(d, "native_gpu.metrics.json", "U-CUDA GPU"),
-                link(d, "candidate_gpu.metrics.json", "AI GPU"),
+                link(d, "candidate_gpu.metrics.json", "Кандидат GPU"),
                 link(d, "prompt-1.txt", "Запрос"),
             ]
             + [link(d, p.name, p.stem) for p in sorted(d.glob("answer-*.json"))]
+            + [link(d, p.name, "Подстановки " + p.stem.split("-")[-1]) for p in sorted(d.glob("order-*.json"))]
         )
         if r["export"]:
             links += " " + link(d, r["export"], "Файл для U-CUDA")
@@ -388,17 +389,17 @@ th,td{text-align:right;white-space:nowrap;padding:10px 8px}th:first-child,td:nth
 .controls{display:flex;gap:12px;flex-wrap:wrap;margin:20px 0 12px;align-items:center}input,select{color:inherit;border:1px solid #abc0c5;background:white;padding:9px 14px;font:inherit;border-radius:6px;max-width:100%}summary{cursor:pointer}p{max-width:1150px}code{font-size:14px}
 </style></head><body><main>
 <header><h1>U-CUDA · проверка моделей схем</h1><div class="stats">
-<div><b>@@n@@</b>Тестовых режимов</div><div><b>@@pass_n@@</b>Формулы ИИ в допуске</div><div><b>@@exports@@</b>Копий для импорта</div><div><b>@@control@@</b>Уточнённых расчётов</div><div><b>@@gpu@@</b>Пар на CUDA</div></div></header>
+<div><b>@@n@@</b>Тестовых режимов</div><div><b>@@pass_n@@</b>Кандидатов в допуске</div><div><b>@@exports@@</b>Копий для импорта</div><div><b>@@control@@</b>Уточнённых расчётов</div><div><b>@@gpu@@</b>Пар на CUDA</div></div></header>
 <section><b>Первый прогон моделей в допуске</b>
 <p>По времени расчёта оптимизированная версия обошла исходную U-CUDA в @@faster@@ из @@pairs@@ сравнений и ngspice в @@faster_ng@@ из @@pairs_ng@@. Сюда входят прямые выражения и частотные модели. Передачу расчёта из U-CUDA в ngspice (@@delegated@@) исключили из сравнения с собственным решателем. Одна строка соответствует одному набору параметров.</p>
 <details><summary>Как читать результаты и где граница допуска</summary>
-<p>Помимо формул ИИ сохранено моделей U-CUDA в допуске — @@native_models@@. Для @@spice_models@@ режимов оставлен прямой запуск ngspice. Он не засчитывается как успешный вывод уравнений. Для повтора откройте model.ucmodel в панели Circuit AI. Для обычной U-CUDA и ngspice сохраните рядом исходные case.json и input.cir, а также доступ к библиотекам.</p>
+<p>Дополнительно сохранено исходных моделей U-CUDA в допуске — @@native_models@@. Для @@spice_models@@ режимов оставлен прямой запуск ngspice. Он не засчитывается как успешный вывод уравнений. Для повтора откройте model.ucmodel в панели Circuit AI. Для обычной U-CUDA и ngspice сохраните рядом исходные case.json и input.cir, а также доступ к библиотекам.</p>
 <p>В первых трёх числовых колонках после размера системы приведена максимальная по наблюдаемым каналам RMSE в вольтах по всем отсчётам. Для частотного анализа берётся модуль комплексной разности. По возможности использован ngspice с ограничением шага в пять раз меньше и допуском reltol 10⁻⁷. Если этот прогон не завершён, разница посчитана с обычным ngspice. Уточнённая модель остаётся численным приближением.</p>
 <p>Каждый выход должен пройти проверку по первым 5% отсчётов (RMSE ≤ 20 мкВ + 0,1% пикового значения опорного сигнала), по всему интервалу (RMSE ≤ 0,1 мВ + 1%) и по пику ошибки (≤ 1 мВ + 5%). «Расхождение на интервале» означает, что короткая проверка пройдена, но сигнал позже вышел за пределы. В хаотических режимах это возможно и при верных уравнениях. Допустимое отклонение среднеквадратичного уровня составляет 10 мВ + 10% пика. Уравнения за пределами допуска не экспортируются. Проверка относится к конкретным значениям параметров, длительности и выбранным выходам.</p>
 <p>Время расчёта в секундах. Для ngspice включены загрузка схемы и run, для U-CUDA — численный цикл с получением каналов. Для прямых выражений и AC учитывается вычисление в NumPy. Компиляция, вызовы модели и полное время с запуском вынесены в CSV. В колонке CUDA показан отдельный запуск одной траектории, если он завершён. Это не пакет из 10 000 параметров. Задачи выполнялись на рабочем компьютере, часть замеров шла параллельно. Пустое значение означает отсутствие сопоставимого результата. Время генерации относится к сохранённым ответам и не включает тайм-ауты. Столбцы с запуском включают старт дочернего процесса и компиляцию, но исключают генерацию, проверку и загрузку сделанных ранее записей. В режиме AC численная линеаризация U-CUDA дополнена решением частотной системы в NumPy.</p></details></section>
 @@REPETITIONS@@<a href="comparison.csv">Все замеры CSV</a><a href="channels.csv">По каналам CSV</a><a href="summary.json">Сводка JSON</a>
 <div class="controls"><input id="query" aria-label="Поиск по схеме" placeholder="Название схемы"><select id="state" aria-label="Результат"><option value="">Все результаты</option>@@OPTIONS@@</select><span id="visible"></span></div>
-<div class="scroll"><table><thead><tr><th>Схема</th><th>Проверка ИИ</th><th>Сохранённая модель</th><th>Метод</th><th>Точек</th><th>Размер</th><th>ng · В</th><th>U · В</th><th>AI · В</th><th>ng · с</th><th>U · с</th><th>AI · с</th><th>AI CUDA · с</th></tr></thead>@@ROWS@@</table></div></main>
+<div class="scroll"><table><thead><tr><th>Схема</th><th>Проверка формул</th><th>Сохранённая модель</th><th>Метод</th><th>Точек</th><th>Размер</th><th>ng · В</th><th>U · В</th><th>Модель · В</th><th>ng · с</th><th>U · с</th><th>Модель · с</th><th>Модель CUDA · с</th></tr></thead>@@ROWS@@</table></div></main>
 <script>const query=document.getElementById('query'),state=document.getElementById('state');
 function filterRows(){let n=0;for(const row of document.querySelectorAll('tbody[data-case]')){row.hidden=(!row.dataset.case.includes(query.value.trim().toLowerCase())||state.value&&row.dataset.status!==state.value);if(!row.hidden)n++} document.getElementById('visible').textContent='Показано '+n}
 query.oninput=state.onchange=filterRows;filterRows()</script></body></html>"""

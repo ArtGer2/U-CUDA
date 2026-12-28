@@ -9,7 +9,7 @@ from cases import Path, copy_case, read, write
 from evaluate import benchmark_native, trial
 from flow import executable, result_dir, setup_env
 from jobs import command, reference
-from providers import fingerprint, prompt
+from providers import REDUCERS, fingerprint, prompt
 from report import csv_file
 
 
@@ -29,14 +29,17 @@ def repeat(src, worker, run):
         i = r["attempt"]
         a = read(src / f"answer-{i}.json")
         text = (src / f"prompt-{i}.txt").read_text(encoding="utf8")
-        if not (
-            text == prompt(d) or text.startswith(prompt(d) + "\nPrevious rejected answer and diagnostic.")
-        ):
+        if a["provider"] in REDUCERS:
+            reference(d, "ng")
+            command(d, "native", [worker, "native"])
+        expected = prompt(d, provider=a["provider"])
+        if not (text == expected or text.startswith(expected + "\nPrevious rejected answer and diagnostic.")):
             raise ValueError("Expansion changed")
-        if fingerprint(text, a["provider"], a["model"]) != a["fingerprint"]:
+        if fingerprint(text, a["provider"], a["model"], d) != a["fingerprint"]:
             raise ValueError("Prompt mismatch")
-        reference(d, "ng")
-        command(d, "native", [worker, "native"])
+        if a["provider"] not in REDUCERS:
+            reference(d, "ng")
+            command(d, "native", [worker, "native"])
         b = benchmark_native(d)
         delegated = b["native"]["delegated"]
         ai = trial(d, worker, a["answer"], substeps=r.get("substeps", 1))

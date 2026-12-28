@@ -27,7 +27,7 @@ def answer(expr="-v"):
     }
 
 
-class Circuit(unittest.TestCase):
+class CircuitFixture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -41,6 +41,64 @@ class Circuit(unittest.TestCase):
         self.c = prepare(self.d, self.src)
         (self.d / "expanded.cir").write_bytes((self.d / "input.cir").read_bytes())
         write(self.root / "suite.json", ["rc"])
+
+    def dae(self, residual="i + u"):
+        raw = dict(
+            vars="u",
+            alg="i",
+            equations="u' = i/c1\n0 = " + residual,
+            values={"c1": "1u"},
+            initial={"u": 1.0, "i": -1.0},
+            nodes=[["out", "i"]],
+        )
+        write(self.d / "native-system.json", raw)
+        return raw
+
+
+class Circuit(CircuitFixture):
+    @patch("providers.ollama")
+    def test_elimination_and_replay(self, request):
+        raw = self.dae()
+        request.return_value = {"order": ["i"]}
+        a = generate(self.d, "ollama-dae", "test")
+        self.assertEqual(request.call_args.args[2]["properties"]["order"]["items"]["enum"], ["i"])
+        self.assertEqual(Model(a, self.c, None).names, ["u"])
+        self.assertEqual(walk(parse(a["states"][0]["expr"]), {"u": 2}, False), -2e6)
+        self.assertEqual(walk(parse(a["outputs"][0]["expr"]), {"u": 2}, False), -2)
+        self.assertEqual(generate(self.d, "ollama-dae", "test", replay=True), a)
+        raw["values"]["c1"] = "2u"
+        write(self.d / "native-system.json", raw)
+        with self.assertRaisesRegex(ValueError, "No matching"):
+            generate(self.d, "ollama-dae", "test", replay=True)
+        b = generate(self.d, "reduce", "native-order")
+        self.assertEqual(walk(parse(b["states"][0]["expr"]), {"u": 2}, False), -1e6)
+        request.assert_called_once()
+
+    def test_only_eliminate_algebraic_with_constant_pivot(self):
+        from reduction import eliminate
+
+        self.dae()
+        for order in [["u"], ["extra"], [], "i", ["i"] * 100]:
+            with self.assertRaises(ValueError):
+                eliminate(self.d, order)
+        for residual in ("u*i", "i*i", "sin(i)", "i-i+u", "u/i", "i**2", "i*1e-20+u"):
+            self.dae(residual)
+            with self.assertRaises(ValueError):
+                eliminate(self.d, ["i"])
+        self.dae("2*i - i/2 + u")
+        a, history = eliminate(self.d, ["i", "i"])
+        self.assertEqual(len(history), 1)
+        self.assertEqual(walk(parse(a["outputs"][0]["expr"]), {"u": 3}, False), -2)
+
+    def test_device_arctangent_and_negative_pivot_size(self):
+        import ast
+        from reduction import eliminate, tree_size
+
+        self.dae("i + atan(u)")
+        a, history = eliminate(self.d, ["i"])
+        self.assertAlmostEqual(walk(parse(a["outputs"][0]["expr"]), {"u": 1}, False), -np.pi / 4)
+        expr = ast.BinOp(ast.Constant(-2.0), ast.Mult(), ast.Constant(-0.0))
+        self.assertEqual(tree_size(expr), len(list(ast.walk(parse(ast.unparse(expr))))))
 
     def test_project_workbook(self):
         src = self.root / "counter.kicad_sch"
@@ -559,7 +617,137 @@ class Circuit(unittest.TestCase):
             cli.assert_not_called()
 
 
-class Access(unittest.TestCase):
+class Access(CircuitFixture):
+    @patch("http.client.HTTPConnection")
+    def test_ollama_local_only(self, conn):
+        response = conn.return_value.getresponse.return_value
+        response.status = 200
+        tags = {"models": [{"name": "qwen3:8b"}, {"name": "test:cloud"}, {"name": "x", "remote_host": "x"}]}
+        response.read.side_effect = [
+            json.dumps(t).encode()
+            for t in (
+                tags,
+                tags,
+                {"model_info": {"general.architecture": "qwen3"}},
+                {"done": True, "message": {"content": json.dumps(answer())}},
+            )
+        ]
+        self.assertEqual(models("ollama", ""), ["qwen3:8b"])
+        self.assertEqual(api("ollama", "qwen3:8b", "", "local netlist"), answer())
+        self.assertEqual(
+            [x.args[1] for x in conn.return_value.request.call_args_list],
+            ["/api/tags", "/api/tags", "/api/show", "/api/chat"],
+        )
+        for call in conn.call_args_list:
+            self.assertEqual(call.args, ("127.0.0.1", 11434))
+        for call in conn.return_value.request.call_args_list:
+            self.assertNotIn("Authorization", call.args[3])
+        req = json.loads(conn.return_value.request.call_args.args[2])
+        self.assertFalse(req["stream"])
+        self.assertIn("states", req["format"]["properties"])
+        self.assertEqual(req["messages"][0]["content"], "local netlist")
+
+    @patch("http.client.HTTPConnection")
+    def test_ollama_bearer_only_in_headers(self, conn):
+        self.dae()
+        token = "local-test-credential"
+        response = conn.return_value.getresponse.return_value
+        response.status = 200
+        tags = {"models": [{"name": "local:1"}]}
+        for provider, result in (("ollama", answer()), ("ollama-dae", {"order": ["i"]})):
+            with self.subTest(provider=provider):
+                conn.reset_mock()
+                response.read.side_effect = [
+                    json.dumps(item).encode()
+                    for item in (
+                        tags,
+                        tags,
+                        {"model_info": {"size": 1}},
+                        {"done": True, "message": {"content": json.dumps(result)}},
+                    )
+                ]
+                self.assertEqual(models(provider, token), ["local:1"])
+                a = generate(self.d, provider, "local:1", token)
+                self.assertEqual(a["status"], "ok")
+                self.assertEqual(generate(self.d, provider, "local:1", replay=True), a)
+                calls = conn.return_value.request.call_args_list
+                self.assertEqual(
+                    [x.args[1] for x in calls], ["/api/tags", "/api/tags", "/api/show", "/api/chat"]
+                )
+                for call in calls:
+                    self.assertEqual(call.args[3]["Authorization"], "Bearer " + token)
+                    self.assertNotIn(token.encode(), call.args[2] or b"")
+                for f in self.d.iterdir():
+                    if f.is_file():
+                        self.assertNotIn(token.encode(), f.read_bytes())
+
+    @patch("http.client.HTTPConnection")
+    def test_ollama_auth_errors(self, conn):
+        token = "local-test-credential"
+        for invalid in ("Bearer " + token, token + "\r\nX-Test: value", "x" * 4097):
+            with self.assertRaises(ValueError) as err:
+                models("ollama", invalid)
+            self.assertNotIn(token, str(err.exception))
+        conn.assert_not_called()
+        response = conn.return_value.getresponse.return_value
+        for status in (401, 403, 302):
+            response.status = status
+            with self.assertRaisesRegex(RuntimeError, str(status)) as err:
+                models("ollama-dae", token)
+            self.assertNotIn(token, str(err.exception))
+        self.assertEqual(conn.call_count, 3)
+        response.read.assert_not_called()
+        response.status = 200
+        response.read.return_value = (
+            json.dumps({"models": [{"name": token}]}).encode().replace(b"l", b"\\u006c")
+        )
+        with self.assertRaises(RuntimeError) as err:
+            models("ollama", token)
+        self.assertNotIn(token, str(err.exception))
+
+    def test_ollama_cli_optional_prompt(self):
+        from flow import main
+
+        args = ["flow.py", str(self.src), "--provider", "ollama-dae", "--out", str(self.root / "out")]
+        for flags, expected in (
+            ([], ""),
+            (["--ask-token"], "local-test"),
+            (["--ask-token", "--replay", str(self.d)], ""),
+        ):
+            with (
+                patch("sys.argv", args + flags),
+                patch("flow.setup_env"),
+                patch("flow.getpass.getpass", return_value="local-test") as ask,
+                patch("flow.process") as run,
+                patch("report.render"),
+            ):
+                main()
+                self.assertEqual(ask.call_count, int(bool(expected)))
+                self.assertEqual(run.call_args.args[3], expected)
+
+    @patch("providers.ollama_request")
+    def test_ollama_refuses_remote_or_missing(self, request):
+        tags = {"models": [{"name": "alias"}]}
+        request.side_effect = [tags, tags, {"remote_model": "cloud", "model_info": {"size": 1}}]
+        for model in ["absent", "alias"]:
+            with self.assertRaises(ValueError):
+                api("ollama", model, "", "netlist")
+        self.assertNotIn("netlist", str(request.call_args_list))
+
+    @patch("providers.ollama_request")
+    def test_ollama_incomplete_response(self, request):
+        request.side_effect = [
+            {"models": [{"name": "test"}]},
+            {"model_info": {"size": 1}},
+            {"done": True, "done_reason": "length", "message": {"content": "{}"}},
+        ]
+        with self.assertRaisesRegex(RuntimeError, "обрезан"):
+            api("ollama", "test", "", "netlist")
+
+    def test_unknown_symbol_diagnostic(self):
+        with self.assertRaisesRegex(ValueError, "undefined name: v_missing"):
+            walk(parse("v_missing + 1"), {})
+
     @patch("http.client.HTTPSConnection")
     def test_api(self, conn):
         r = conn.return_value.getresponse.return_value
@@ -623,7 +811,33 @@ class Access(unittest.TestCase):
             p.switch()
             self.assertEqual(p.v["token"].get(), "")
             self.assertTrue(p.token.cget("show"))
-            self.assertEqual(p.token.instate(["disabled"]), provider in ("codex", "claude"))
+            self.assertEqual(p.token.instate(["disabled"]), provider in ("codex", "claude", "reduce"))
+            self.assertEqual(p.model.instate(["disabled"]), provider == "reduce")
+            if provider.startswith("ollama"):
+                expected = "qwen3:8b" if provider == "ollama" else "qwen3:4b-instruct"
+                self.assertEqual(p.v["model"].get(), expected)
+                self.assertFalse(p.refresh.instate(["disabled"]))
+                self.assertIn("127.0.0.1", p.hint.cget("text"))
+                with patch("panel.models", return_value=["local:test"]) as fetch:
+                    with patch.object(p, "begin", side_effect=lambda work: work()):
+                        p.list_models()
+                        fetch.assert_called_once_with(provider, "")
+                        p.v["token"].set("local-test")
+                        p.list_models()
+                        fetch.assert_called_with(provider, "local-test")
+                        self.assertEqual(p.v["token"].get(), "local-test")
+                p.v["path"].set(str(self.src))
+                p.v["folder"].set(str(self.root / "panel-out"))
+                with (
+                    patch("panel.messagebox.askokcancel", return_value=True) as confirm,
+                    patch.object(p, "begin", side_effect=lambda work: work()),
+                    patch("panel.process", return_value={"status": "verified"}) as process,
+                    patch("panel.render"),
+                ):
+                    p.start(False)
+                    self.assertNotIn("local-test", str(confirm.call_args))
+                    self.assertEqual(process.call_args.args[3], "local-test")
+                    self.assertEqual(p.v["token"].get(), "")
             if provider == "codex":
                 self.assertEqual(p.v["model"].get(), SOL)
 

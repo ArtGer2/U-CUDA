@@ -10,8 +10,9 @@ from tkinter import filedialog, messagebox, ttk
 
 try:
     from cases import copy_case, inventory, prepare, write
-    from flow import defaults, expand, process, result_dir, run_local, setup_env
-    from providers import SOL, models, prompt
+    from flow import defaults, executable, expand, process, result_dir, run_local, setup_env
+    from jobs import native
+    from providers import OLLAMA_DAE_MODEL, OLLAMA_MODEL, OLLAMA_PROVIDERS, REDUCERS, SOL, models, prompt
     from report import render
 except ImportError as ex:
     if __name__ == "__main__":
@@ -19,11 +20,22 @@ except ImportError as ex:
     raise
 AUTH = {
     "ChatGPT · Codex": "codex",
+    "Сокращение ДАУ · без ИИ": "reduce",
+    "Ollama · сокращение ДАУ": "ollama-dae",
+    "Ollama · вывод уравнений": "ollama",
     "OpenAI · API": "openai",
     "Claude · Anthropic API": "anthropic",
     "Claude Code · CLI": "claude",
 }
-PRESET = {"codex": [SOL], "openai": [], "anthropic": [], "claude": ["sonnet", "opus", "haiku"]}
+PRESET = {
+    "codex": [SOL],
+    "ollama": [OLLAMA_MODEL],
+    "ollama-dae": [OLLAMA_DAE_MODEL],
+    "reduce": ["native-order"],
+    "openai": [],
+    "anthropic": [],
+    "claude": ["sonnet", "opus", "haiku"],
+}
 
 
 class Panel:
@@ -153,10 +165,21 @@ class Panel:
         k = AUTH[self.v["auth"].get()]
         self.v["token"].set("")
         self.model["values"] = PRESET[k]
+        self.model.configure(state="disabled" if k == "reduce" else "normal")
         self.v["model"].set((PRESET[k] or [""])[0])
         api = k in ("openai", "anthropic")
-        self.token.configure(state="normal" if api else "disabled")
-        self.refresh.configure(state="normal" if api and not self.running else "disabled")
+        can_auth = api or k in OLLAMA_PROVIDERS
+        self.token.configure(state="normal" if can_auth else "disabled")
+        self.refresh.configure(state="normal" if can_auth and not self.running else "disabled")
+        if k == "reduce":
+            self.hint["text"] = "Локальные подстановки в исходном порядке. Запросов к модели нет."
+            return
+        if k in OLLAMA_PROVIDERS:
+            action = (
+                "Модель выбирает порядок подстановок." if k == "ollama-dae" else "Модель выводит формулы."
+            )
+            self.hint["text"] = "127.0.0.1:11434 · Токен необязателен, вводите без Bearer. " + action
+            return
         self.hint["text"] = (
             "API оплачивается отдельно. Ключ в памяти до завершения запроса. Можно ввести ID модели вручную."
             if api
@@ -185,7 +208,7 @@ class Panel:
     def list_models(self):
         key = self.v["token"].get().strip()
         p = AUTH[self.v["auth"].get()]
-        if not key:
+        if not key and p not in OLLAMA_PROVIDERS:
             return self.warn("Введите API-ключ для списка моделей.")
         self.begin(lambda: self.q.put(("models", models(p, key))))
 
@@ -234,12 +257,25 @@ class Panel:
             return self.warn("Укажите модель.")
         if not preview and not cache and api and not v["token"]:
             return self.warn("Введите ключ выбранного провайдера.")
-        if not preview and not cache:
+        if not preview and not cache and provider != "reduce":
             count = 2 if self.retry.get() else 1
+            if provider in OLLAMA_PROVIDERS:
+                details = "Запросы к Ollama на 127.0.0.1:11434 " + (
+                    "с токеном." if v["token"] else "без токена."
+                )
+            elif api:
+                details = "Возможна отдельная оплата API."
+            else:
+                details = "Используется авторизация CLI."
+            payload = (
+                "уравнения ДАУ, имена переменных и диагностику"
+                if provider == "ollama-dae"
+                else "раскрытые схемы, узлы, рабочие точки DC, таблицы переходов и диагностику"
+            )
             if not messagebox.askokcancel(
-                "Отправка схемы",
-                f"{v['auth']}  /  {v['model']}\n\nФайл {src.name}. Схем в задании — {len(names)}. Провайдер получит раскрытые схемы, узлы, рабочие точки DC, таблицы переходов и диагностику. До {count * len(names)} запросов.\n"
-                + ("Возможна отдельная оплата API." if api else "Используется авторизация CLI."),
+                "Локальная модель" if provider in OLLAMA_PROVIDERS else "Отправка схемы",
+                f"{v['auth']}  /  {v['model']}\n\nФайл {src.name}. Схем в задании — {len(names)}. Провайдер получит {payload}. До {count * len(names)} запросов.\n"
+                + details,
                 parent=self.root,
             ):
                 return
@@ -248,7 +284,7 @@ class Panel:
         attempts = 2 if self.retry.get() else 1
         if not preview:
             self.v["token"].set("")
-        else:
+        if preview or cache:
             v["token"] = ""
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")
@@ -272,7 +308,9 @@ class Panel:
                         prepare(d, src, v["probes"].split(), ps=ps, analysis=v["analysis"])
                     if preview:
                         expand(d, notify=self.send)
-                        text = prompt(d)
+                        if provider in REDUCERS:
+                            native(d, executable())
+                        text = prompt(d, provider=provider)
                         (d / "preview.txt").write_text(text, encoding="utf8")
                         self.send(text)
                         continue
@@ -359,7 +397,8 @@ class Panel:
             kind, x = self.q.get_nowait()
             if kind == "models":
                 self.model["values"] = x
-                self.v["model"].set(x[0] if x else "")
+                if self.v["model"].get() not in x:
+                    self.v["model"].set(x[0] if x else "")
                 self.v["status"].set(f"Доступно моделей: {len(x)}")
             elif kind == "log":
                 self.v["status"].set(x[:120])
@@ -376,7 +415,7 @@ class Panel:
                 self.running = False
                 self.auth.configure(state="readonly")
                 self.stop.configure(state="disabled")
-                if AUTH[self.v["auth"].get()] in ("openai", "anthropic"):
+                if AUTH[self.v["auth"].get()] in ("openai", "anthropic", *OLLAMA_PROVIDERS):
                     self.refresh.configure(state="normal")
                 for b in self.buttons:
                     b.configure(state="normal")

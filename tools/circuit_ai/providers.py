@@ -12,6 +12,10 @@ import time
 from cases import Path, read, write
 
 SOL = "gpt-6.2-sol"
+OLLAMA_MODEL = "qwen3:8b"
+OLLAMA_DAE_MODEL = "qwen3:4b-instruct"
+OLLAMA_PROVIDERS = ("ollama", "ollama-dae")
+REDUCERS = ("ollama-dae", "reduce")
 
 
 def obj(**kw):
@@ -60,7 +64,29 @@ def state_tables(d, deck):
     return tables
 
 
-def prompt(d, feedback=""):
+OLLAMA_FORMAT = """
+Output compact JSON with status, reason, states, algebraic, outputs. Choose an economical
+formulation. Before answering, substitute ALL component values as numbers in SI units.
+The only names allowed in expr are declared unknowns, pi, t (time) or s (AC), and the
+listed functions. Do not write component names, V(...), derivatives or '=' in expr.
+Each unknown appears exactly once, in states OR algebraic. Use [] for an empty list.
+Each state expr is the right hand side of its time derivative. For example, a state
+with derivative -2*u has {"name":"u","initial":1,"expr":"-2*u"}. Each algebraic expr
+is a residual, never an assignment. Output entries have only name and expr.
+Check signs, powers of ten and initial values. Keep reason empty on success.
+"""
+
+
+def prompt(d, feedback="", provider=None):
+    if provider in REDUCERS:
+        from reduction import order_prompt
+
+        if provider == "reduce":
+            return order_prompt(d, local=True)
+        p = order_prompt(d)
+        if feedback:
+            p += "\nPrevious rejected answer and diagnostic. Try another order. " + feedback[:2400]
+        return p
     c = read(d / "case.json")
     deck = (d / "expanded.cir").read_text(encoding="utf8")
     clean = []
@@ -98,6 +124,8 @@ def prompt(d, feedback=""):
         )
     if len(p) > 135000:
         raise ValueError("Circuit context too large")
+    if provider == "ollama":
+        p += OLLAMA_FORMAT
     if feedback:
         p += "\nPrevious rejected answer and diagnostic. Re-derive it without fitting: " + feedback[:16000]
     return p
@@ -175,17 +203,22 @@ def codex(text, model):
         return read(out)
 
 
-def fingerprint(p, provider, model):
-    return hashlib.sha256(json.dumps([p, provider, model, SCHEMA], sort_keys=True).encode()).hexdigest()
+def fingerprint(p, provider, model, d=None):
+    data = [p, provider, model, SCHEMA]
+    if provider in REDUCERS:
+        from reduction import order_schema
+
+        data.extend([order_schema(d), read(d / "native-system.json"), read(d / "case.json")])
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
 def generate(d, provider, model, key="", attempt=1, feedback="", replay=False):
-    if provider not in ("codex", "claude", "openai", "anthropic") or not re.fullmatch(
+    if provider not in ("codex", "claude", "openai", "anthropic", "ollama", *REDUCERS) or not re.fullmatch(
         r"[A-Za-z0-9][A-Za-z0-9._:-]{0,99}", model
     ):
         raise ValueError("Invalid model identifier")
-    p = prompt(d, feedback)
-    tag = fingerprint(p, provider, model)
+    p = prompt(d, feedback, provider)
+    tag = fingerprint(p, provider, model, d)
     path = d / f"answer-{attempt}.json"
     if path.exists():
         saved = read(path)
@@ -194,15 +227,24 @@ def generate(d, provider, model, key="", attempt=1, feedback="", replay=False):
         # accept an archived retry for the exact same original request, then test it again.
         if replay and attempt > 1 and matches and (d / f"prompt-{attempt}.txt").is_file():
             prev = (d / f"prompt-{attempt}.txt").read_text(encoding="utf8")
-            if prev.startswith(prompt(d) + "\nPrevious rejected answer and diagnostic."):
-                tag = fingerprint(prev, provider, model)
+            if prev.startswith(prompt(d, provider=provider) + "\nPrevious rejected answer and diagnostic."):
+                tag = fingerprint(prev, provider, model, d)
         if matches and saved["fingerprint"] == tag:
             return saved["answer"]
     if replay:
         raise ValueError("No matching cached answer")
     (d / f"prompt-{attempt}.txt").write_text(p, encoding="utf8")
     t = time.perf_counter()
-    a = codex(p, model) if provider == "codex" else api(provider, model, key, p)
+    if provider in REDUCERS:
+        from reduction import eliminate, order_schema, system
+
+        order = (
+            system(d)[1] if provider == "reduce" else ollama(model, p, order_schema(d), token=key)["order"]
+        )
+        a, substitutions = eliminate(d, order)
+        write(d / f"order-{attempt}.json", {"order": order, "substitutions": substitutions})
+    else:
+        a = codex(p, model) if provider == "codex" else api(provider, model, key, p)
     if not isinstance(a, dict) or set(a) != set(SCHEMA["properties"]):
         raise ValueError("Invalid response shape")
     if key and key in json.dumps(a):
@@ -260,7 +302,89 @@ def http(provider, key, path, data=None):
         conn.close()
 
 
+def ollama_request(path, data=None, *, token=""):
+    """Only contact the loopback daemon. Do not follow redirects or pull weights."""
+    import http.client
+
+    headers = {"Content-Type": "application/json"}
+    if token:
+        if not re.fullmatch(r"[\x21-\x7e]{1,4096}", token):
+            raise ValueError("Введите токен Ollama без пробелов и префикса Bearer.")
+        headers["Authorization"] = "Bearer " + token
+    conn = http.client.HTTPConnection("127.0.0.1", 11434, timeout=360 if path == "/api/chat" else 10)
+    try:
+        body = json.dumps(data, ensure_ascii=False).encode() if data is not None else None
+        conn.request("POST" if body else "GET", path, body, headers)
+        response = conn.getresponse()
+        if response.status in (401, 403):
+            raise RuntimeError(f"Ollama HTTP {response.status}. Проверьте токен и права доступа.")
+        if response.status != 200:
+            raise RuntimeError(f"Ollama HTTP {response.status}. Проверьте модель и доступную память.")
+        raw = response.read(8000001)
+        if len(raw) > 8000000:
+            raise ValueError("Ollama response too large")
+        result = json.loads(raw)
+        if not isinstance(result, dict) or result.get("error"):
+            raise ValueError("Ollama response error")
+        # A proxy can echo the header, including in an escaped field. Never display or save it.
+        if token and (token.encode() in raw or token in json.dumps(result)):
+            raise ValueError("Unsafe provider response")
+        return result
+    except (OSError, http.client.HTTPException, ValueError):
+        raise RuntimeError("Проверьте Ollama на 127.0.0.1:11434 и ответ локальной модели.") from None
+    finally:
+        conn.close()
+
+
+def local_models(token=""):
+    return sorted(
+        row["name"]
+        for row in ollama_request("/api/tags", token=token).get("models", [])
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,99}", row.get("name", ""))
+        and "cloud" not in row["name"].lower()
+        and not row.get("remote_host")
+        and not row.get("remote_model")
+    )
+
+
+def ollama(model, prompt_text, schema=SCHEMA, *, token=""):
+    if model not in local_models(token):
+        raise ValueError("Выберите установленную локальную модель из списка Ollama.")
+    info = ollama_request("/api/show", {"model": model}, token=token)
+    if info.get("remote_host") or info.get("remote_model") or not info.get("model_info"):
+        raise ValueError("Ollama: нужны локальные веса модели.")
+    size = len(prompt_text.encode())
+    if size > 12000:
+        raise ValueError("Слишком длинная схема для локального контекста Ollama.")
+    result = ollama_request(
+        "/api/chat",
+        {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt_text}],
+            "stream": False,
+            "think": False,
+            "format": schema,
+            "options": {
+                "temperature": 0,
+                "seed": 42,
+                "num_ctx": 4096 if size <= 6200 else 8192,
+                "num_batch": 128,
+                "num_predict": 1536 if schema is SCHEMA else 400,
+            },
+        },
+        token=token,
+    )
+    if not result.get("done") or result.get("done_reason") == "length":
+        raise RuntimeError("Ollama: ответ модели обрезан.")
+    answer = json.loads(result["message"]["content"])
+    if token and token in json.dumps(answer):
+        raise ValueError("Unsafe provider response")
+    return answer
+
+
 def models(provider, key):
+    if provider in OLLAMA_PROVIDERS:
+        return local_models(key)
     if provider == "codex":
         return [SOL]
     if provider == "claude":
@@ -270,6 +394,8 @@ def models(provider, key):
 
 
 def api(provider, model, key, p):
+    if provider == "ollama":
+        return ollama(model, p, token=key)
     if provider == "claude":
         cli = shutil.which("claude")
         if not cli:
