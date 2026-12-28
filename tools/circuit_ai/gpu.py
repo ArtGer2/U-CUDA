@@ -12,7 +12,7 @@ def device_check(d, exe, mode):
     if len(read(d / (mode + ".json"))["vars"]) > 64:
         write(d / (tag + ".time.json"), {"exit": 125, "seconds": 0})
         raise ValueError("CUDA comparison limited to 64 variables to bound compiler memory")
-    r = read(d / "result.json") if mode == "candidate" else {}
+    r = read(d / "result.json") if mode == "candidate" else {"substeps": c.get("native_substeps", 1)}
     if mode == "candidate":
         a = read(d / f"answer-{r['attempt']}.json")["answer"]
         model = Model(a, dict(c, substeps=r.get("substeps", 1)), d)

@@ -51,6 +51,9 @@ struct SpiceImportOptions {
     bool   ideal_bjts       = false;
     // Каталог файла — от него считаются относительные пути .include.
     std::string base_dir;
+    // Enable candidates that need an independent transient check before use.
+    // Ordinary Phase keeps the event-driven solver for switches.
+    bool verify_transient = false;
 };
 
 struct SpiceImportResult {

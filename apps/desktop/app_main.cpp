@@ -591,7 +591,7 @@ static std::string pick_save_csv_file_win() {
 
 #ifdef U_CUDA_CIRCUIT_AI
 // Optional external circuit compiler. Arguments contain paths only.
-static std::string launch_circuit_ai(const std::string& input) {
+static std::string launch_circuit_ai(const std::string& input, bool verify) {
     namespace fs = std::filesystem;
     const auto base = fs::u8path(exe_dir());
     const auto script = base / "circuit_ai" / "panel.py";
@@ -609,6 +609,7 @@ static std::string launch_circuit_ai(const std::string& input) {
         if (src.find(L'"') != std::wstring::npos || !fs::is_regular_file(src)) return "Choose a circuit file first.";
         command += L" \"" + src + L"\"";
     }
+    if (verify) command += L" --verify-open";
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
@@ -758,7 +759,8 @@ int main(int argc, char** argv) {
     cb.pick_open_file_text = pick_open_text_file_win;
     cb.pick_open_file_circuit = pick_open_circuit_file_win;
 #if defined(_WIN32) && defined(U_CUDA_CIRCUIT_AI)
-    cb.open_circuit_ai = launch_circuit_ai;
+    cb.open_circuit_ai = [](const std::string& path) { return launch_circuit_ai(path, false); };
+    cb.verify_circuit = [](const std::string& path) { return launch_circuit_ai(path, true); };
     cb.read_circuit_ai_copy = open_circuit_ai_copy;
 #endif
 #ifdef UCUDA_UI_TESTS

@@ -19,6 +19,19 @@ The strict `spice_import` entry point produces native DAEs. For Phase,
 `spice_import_for_phase` reads a missing `.tran` from the adjacent KiCad
 `.wbk` file. An explicit netlist analysis takes precedence.
 
+The optional circuit worker sets `SpiceImportOptions::verify_transient` for
+transient candidates that will be checked against an independent ngspice run.
+This enables memoryless voltage-controlled switches and static networks in
+that path. Phase keeps its event-driven switch handling. Diodes combine AREA
+and M for parallel junctions. XSPICE gain accepts single-ended voltage ports
+and constant gain and offsets. This path also checks PSpice VSWITCH, simplified
+MOS3 (explicit KP and VTO, optional THETA, RD, RS, CGSO and CGDO), body diode
+leakage, diode BV/IBV, AM and SFFM sources. Other MOS3 physical corrections
+are rejected. UIC loops of linear capacitors redistribute charge to satisfy
+the voltage constraints. For hysteresis and digital circuits the Python panel
+can also verify a separate CPU event model. An unsuccessful check retains
+the ngspice backend when available.
+
 On Windows, Phase can use KiCad's `ngspice.dll` for switch and digital models
 and for explicit Gear integration or charge tolerance with coupled inductors.
 These snapshots expose node voltages on CPU only. The import summary identifies

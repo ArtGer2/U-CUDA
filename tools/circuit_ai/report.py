@@ -55,11 +55,36 @@ def group(d):
     cats = [optional(d / (n + "_gpu.metrics.json")) for n in ("native", "candidate")]
     gpu_ok = [bool(m.get("error")) and has_coverage(c, m["error"]) and accepted(m["error"]) for m in cats]
     reasons = [x for x in [why, a.get("reason"), a.get("retry_error"), b.get("native_error")] if x]
+    selection = a.get("selection", {})
+    ai = selection.get("ai", {})
+    if ai and selection.get("chosen") != "sol":
+        responses = [read(p) for p in sorted((d / "ai").glob("answer-*.json"))[:ai.get("attempts", 0)]]
+    if ai.get("replay"):
+        reasons.append("Ответ ИИ из кэша проверен повторно. Время генерации относится к исходному запросу.")
+    dyn = optional(d / "dynamics.json").get("local", {})
+    stat = optional(d / "statistics.json")
+    if stat and stat["status"] != "not_applicable":
+        reasons.insert(0, stat["message"] + " " + stat["reason"])
+    if dyn:
+        reasons.append(
+            "Диагностика локальной модели. Спектр TV " + num(dyn["spectrum_tv"])
+            + ", распределение W₁/σ " + num(dyn["wasserstein_sigma"])
+            + ", фазовый портрет TV " + num(dyn["portrait_tv"]) + ". Это не проверка траектории."
+        )
+    if selection:
+        timings = " · ".join(
+            f"{k} {statistics.median(samples)*1000:.2f} мс ({len(samples)})"
+            for k, samples in selection.get("times_s", {}).items()
+        )
+        reasons.insert(0, "Автовыбор — " + selection["chosen"] + ". " + timings)
+        reasons.extend(selection.get("errors", {}).values())
     if status == "legacy grid":
         reasons.append("Старое сравнение пропускает точки между отсчётами. Запустите проверку заново.")
-    if err.get("coverage"):
-        span = err["coverage"]
-        reasons.append(f"Проверено {err['samples']} точек от {span['start']:.6g} до {span['stop']:.6g} с.")
+    measured = nat if selection.get("chosen") == "native" else a
+    observed = measured.get("error", {})
+    if observed.get("coverage"):
+        span = observed["coverage"]
+        reasons.append(f"Проверено {observed['samples']} точек от {span['start']:.6g} до {span['stop']:.6g} с.")
     for label, metrics, checked in zip(("U-CUDA", "Кандидат"), cats, gpu_ok):
         if metrics and not checked:
             reasons.append(f"{label} CUDA · точность не подтверждена, время исключено из сводки ускорения.")
@@ -115,10 +140,20 @@ def group(d):
         "case": d.name,
         "status": status,
         "route": route,
-        "substeps": a.get("substeps"),
-        "method": c.get("scheme", "Rodas4") if c.get("h") else "AC",
+        "auto_choice": selection.get("chosen", ""),
+        "ai_check": ai.get("status", ""),
+        "ai_replay": ai.get("replay", ""),
+        "similar_dynamics": dyn.get("similar", ""),
+        "statistical_status": stat.get("status", ""),
+        "statistical_model": (d / "statistical.ucmodel").is_file(),
+        "checked_ucuda": bool(b.get("fine")) and route in ("native", "optimized", "events") and (
+            good and accepted(err) if route != "native" else not nat.get("delegated")
+            and bool(nat.get("error")) and has_coverage(c, nat["error"]) and accepted(nat["error"])
+        ),
+        "substeps": measured.get("substeps"),
+        "method": "Events CPU" if route == "events" else c.get("scheme", "Rodas4") if c.get("h") else "AC",
         "channels": len(c.get("nodes", [])),
-        "samples": err.get("samples", ng.get("samples")),
+        "samples": observed.get("samples", ng.get("samples")),
         "stop_s": c.get("stop"),
         "reference": "ngspice fine" if b.get("fine") else "ngspice" if ng else "-",
         "provider": responses[-1]["provider"] if responses else "",
@@ -156,15 +191,22 @@ def group(d):
         "gpu_pair_verified": all(gpu_ok),
     }
     channels = []
+    method = "AI" if not selection or selection.get("chosen") == "sol" else (
+        "events" if route == "events" else "reduced"
+    )
     for title, m in [
         ("ngspice", ng),
         ("native", nat),
-        ("AI", a),
+        (method, a),
         ("native GPU", cats[0]),
-        ("AI GPU", cats[1]),
+        (method + " GPU", cats[1]),
     ]:
         for chan in m.get("error", {}).get("channels", []):
             channels.append(dict(case=d.name, method=title, **chan))
+    if ai and selection.get("chosen") != "sol":
+        trial = optional(d / "ai" / f"trial-{ai.get('attempts', 0)}.json")
+        for chan in trial.get("error", {}).get("channels", []):
+            channels.append(dict(case=d.name, method="AI rejected", **chan))
     return row, channels
 
 
@@ -197,7 +239,15 @@ def summarize(rows):
     summary = {
         "cases": len(rows),
         "routes": dict(Counter(r.get("route") or "none" for r in rows)),
-        "statuses": dict(Counter(r["status"] for r in rows)),
+        "statuses": dict(Counter("verified" if r["auto_choice"] and r["checked_ucuda"] else r["status"] for r in rows)),
+        "candidate_statuses": dict(Counter(r["status"] for r in rows)),
+        "chosen": dict(Counter(r["auto_choice"] for r in rows if r["auto_choice"])),
+        "fallback_ai_checks": sum(bool(r["ai_check"]) for r in rows),
+        "fallback_ai_accepted": sum(r["auto_choice"] == "sol" and r["checked_ucuda"] for r in rows),
+        "diagnostics": sum(r["similar_dynamics"] != "" for r in rows),
+        "statistical_verdicts": dict(Counter(r["statistical_status"] for r in rows if r["statistical_status"])),
+        "statistical_models": sum(r["statistical_model"] for r in rows),
+        "checked_ucuda": sum(r["checked_ucuda"] for r in rows),
         "control": sum(r["reference"] == "ngspice fine" for r in rows),
         "exports": sum(bool(r["export"]) for r in rows),
         "native_completed": sum(r["native_s"] is not None for r in rows),
@@ -215,7 +265,7 @@ def summarize(rows):
             "faster": sum(x > 1 for x in ratios),
             "median_ratio": statistics.median(ratios),
         }
-    if verified:
+    if verified and not all(r["auto_choice"] for r in verified):
         summary["median_generation_s"] = statistics.median(r["inference_s"] for r in verified)
     for k in ("ng", "native"):
         matched = [r for r in rows if r["speedup_vs_" + k] is not None]
@@ -241,8 +291,36 @@ def summarize(rows):
 def render(out):
     rows = []
     channels = []
+    dynamics = []
+    statistics_rows = []
     for name in read(out / "suite.json"):
         d = out / name
+        st = optional(d / "statistics.json")
+        if st and st["status"] != "not_applicable":
+            ci = st.get("uncertainty") or {}
+            for kind in ("local", "baseline"):
+                check = st.get(kind, {})
+                statistics_rows.append(dict(
+                    case=name, source=st["source"] if kind == "local" else "ng",
+                    verdict=st["status"] if kind == "local" else "control",
+                    first5=st.get("early", {}).get("ok") if kind == "local" else None,
+                    samples=st.get("samples"), blocks=ci.get("blocks"),
+                    mean_upper=ci.get("mean_upper") if kind == "local" else None,
+                    std_upper=ci.get("std_upper") if kind == "local" else None,
+                    **{k: check.get("metrics", {}).get(k) for k in st["limits"]},
+                    failed=" ".join(check.get("failed", [])), reason=st["reason"] if kind == "local" else "",
+                ))
+        data = optional(d / "dynamics.json")
+        if data:
+            for key in ("local", "ng"):
+                stats = data[key]
+                dynamics.append(dict(
+                    case=name, source=data["source"] if key == "local" else "ng", samples=data["samples"],
+                    first5=stats["short"], similar=stats["similar"], spectrum_tv=stats["spectrum_tv"],
+                    wasserstein_sigma=stats["wasserstein_sigma"], portrait_tv=stats["portrait_tv"],
+                    axes=" ".join(stats["axes"]), slope_per_s=(stats["divergence"] or {}).get("slope_per_s"),
+                    fine_slope_per_s=(stats["reference_divergence"] or {}).get("slope_per_s"),
+                ))
         if (
             not (d / "signals.html").exists()
             and ((d / "model.ucmodel").is_file() or optional(d / "result.json").get("error"))
@@ -264,6 +342,10 @@ def render(out):
     write(out / "summary.json", summary)
     csv_file(out / "comparison.csv", rows)
     csv_file(out / "channels.csv", channels)
+    if dynamics:
+        csv_file(out / "dynamics.csv", dynamics)
+    if statistics_rows:
+        csv_file(out / "statistics.csv", statistics_rows)
 
     def link(d, p, title):
         from urllib.parse import quote
@@ -273,13 +355,16 @@ def render(out):
     from flow import ROUTES
 
     body = []
+    displayed = Counter()
     for r in rows:
         d = out / r["case"]
-        ok = r["status"] == "verified"
+        ok = r["checked_ucuda"] if r["auto_choice"] else r["status"] == "verified"
+        status = "verified" if ok else r["status"]
+        displayed[status] += 1
         clr = "green" if ok else "amber" if r["status"] == "drift" else "dark"
         cells = [
             esc(r["case"]),
-            esc(STATUS[r["status"]]),
+            "Проверена исходная ДАУ" if ok and r["auto_choice"] == "native" else esc(STATUS[r["status"]]),
             esc(ROUTES.get(r["route"], "—")),
             esc(r["method"]),
             esc(r["samples"] or "—"),
@@ -298,6 +383,11 @@ def render(out):
                 link(d, "native-system.json", "Уравнения U-CUDA"),
                 link(d, "result.json", "Проверка"),
                 link(d, "base.json", "Исходная модель"),
+                link(d, "event-check.json", "Переключения"),
+                link(d, "dynamics.json", "Динамика"),
+                link(d, "statistics.json", "Статистическая проверка"),
+                link(d, "statistical.ucmodel", "Модель только для статистики"),
+                link(d, "ai/trial-1.json", "Проверка ИИ"),
                 link(d, "native_gpu.metrics.json", "U-CUDA GPU"),
                 link(d, "candidate_gpu.metrics.json", "Кандидат GPU"),
                 link(d, "prompt-1.txt", "Запрос"),
@@ -323,7 +413,7 @@ def render(out):
         if len(attempts) > 1:
             sub += "<br>" + " → ".join(esc(STATUS[x]) for x in attempts)
         body.append(
-            f'<tbody class="{clr}" data-status="{esc(r["status"])}" data-case="{esc(d.name.lower())}">'
+            f'<tbody class="{clr}" data-status="{esc(status)}" data-case="{esc(d.name.lower())}">'
             + row
             + '<tr><td class="detail" colspan="14">'
             + sub
@@ -332,14 +422,20 @@ def render(out):
             + "</td></tr></tbody>"
         )
     options = "".join(
-        f'<option value="{k}">{STATUS[k]} ({v})</option>' for k, v in summary["statuses"].items()
+        f'<option value="{k}">{STATUS[k]} ({v})</option>' for k, v in displayed.items()
     )
     speed = summary["native_verified"]
     vs = summary["ng_verified"]
     page = PAGE.replace("@@OPTIONS@@", options).replace("@@ROWS@@", "".join(body))
+    page = page.replace("@@DYNAMICS@@", '<a href="dynamics.csv">Динамика CSV</a>' if dynamics else "")
+    page = page.replace("@@STATISTICS@@", (
+        f'<p><a href="statistics.csv">Статистическая проверка CSV</a> · '
+        f'Доступно моделей только для статистики — {summary["statistical_models"]}. '
+        'В число точных траекторий они не входят. Для поточечного расчёта оставлен ngspice.</p>'
+    ) if statistics_rows else "")
     for k, v in {
         "n": len(rows),
-        "pass_n": summary["statuses"].get("verified", 0),
+        "pass_n": sum(r["checked_ucuda"] if r["auto_choice"] else r["status"] == "verified" for r in rows),
         "exports": summary["exports"],
         "control": summary["control"],
         "native_models": summary["routes"].get("native", 0),
@@ -389,15 +485,16 @@ th,td{text-align:right;white-space:nowrap;padding:10px 8px}th:first-child,td:nth
 .controls{display:flex;gap:12px;flex-wrap:wrap;margin:20px 0 12px;align-items:center}input,select{color:inherit;border:1px solid #abc0c5;background:white;padding:9px 14px;font:inherit;border-radius:6px;max-width:100%}summary{cursor:pointer}p{max-width:1150px}code{font-size:14px}
 </style></head><body><main>
 <header><h1>U-CUDA · проверка моделей схем</h1><div class="stats">
-<div><b>@@n@@</b>Тестовых режимов</div><div><b>@@pass_n@@</b>Кандидатов в допуске</div><div><b>@@exports@@</b>Копий для импорта</div><div><b>@@control@@</b>Уточнённых расчётов</div><div><b>@@gpu@@</b>Пар на CUDA</div></div></header>
-<section><b>Первый прогон моделей в допуске</b>
+<div><b>@@n@@</b>Тестовых режимов</div><div><b>@@pass_n@@</b>Моделей в допуске</div><div><b>@@exports@@</b>Копий для импорта</div><div><b>@@control@@</b>Уточнённых расчётов</div><div><b>@@gpu@@</b>Пар на CUDA</div></div></header>
+<p>Для автопроверки учитывается выбранная модель U-CUDA. Колонки «Модель» и замеры ускорения относятся к проверяемому сокращению, даже когда исходная ДАУ оказалась быстрее. Время подготовки и проверки схемы в ускорение не входит.</p>
+@@STATISTICS@@<section><b>Первый прогон моделей в допуске</b>
 <p>По времени расчёта оптимизированная версия обошла исходную U-CUDA в @@faster@@ из @@pairs@@ сравнений и ngspice в @@faster_ng@@ из @@pairs_ng@@. Сюда входят прямые выражения и частотные модели. Передачу расчёта из U-CUDA в ngspice (@@delegated@@) исключили из сравнения с собственным решателем. Одна строка соответствует одному набору параметров.</p>
 <details><summary>Как читать результаты и где граница допуска</summary>
 <p>Дополнительно сохранено исходных моделей U-CUDA в допуске — @@native_models@@. Для @@spice_models@@ режимов оставлен прямой запуск ngspice. Он не засчитывается как успешный вывод уравнений. Для повтора откройте model.ucmodel в панели Circuit AI. Для обычной U-CUDA и ngspice сохраните рядом исходные case.json и input.cir, а также доступ к библиотекам.</p>
 <p>В первых трёх числовых колонках после размера системы приведена максимальная по наблюдаемым каналам RMSE в вольтах по всем отсчётам. Для частотного анализа берётся модуль комплексной разности. По возможности использован ngspice с ограничением шага в пять раз меньше и допуском reltol 10⁻⁷. Если этот прогон не завершён, разница посчитана с обычным ngspice. Уточнённая модель остаётся численным приближением.</p>
 <p>Каждый выход должен пройти проверку по первым 5% отсчётов (RMSE ≤ 20 мкВ + 0,1% пикового значения опорного сигнала), по всему интервалу (RMSE ≤ 0,1 мВ + 1%) и по пику ошибки (≤ 1 мВ + 5%). «Расхождение на интервале» означает, что короткая проверка пройдена, но сигнал позже вышел за пределы. В хаотических режимах это возможно и при верных уравнениях. Допустимое отклонение среднеквадратичного уровня составляет 10 мВ + 10% пика. Уравнения за пределами допуска не экспортируются. Проверка относится к конкретным значениям параметров, длительности и выбранным выходам.</p>
 <p>Время расчёта в секундах. Для ngspice включены загрузка схемы и run, для U-CUDA — численный цикл с получением каналов. Для прямых выражений и AC учитывается вычисление в NumPy. Компиляция, вызовы модели и полное время с запуском вынесены в CSV. В колонке CUDA показан отдельный запуск одной траектории, если он завершён. Это не пакет из 10 000 параметров. Задачи выполнялись на рабочем компьютере, часть замеров шла параллельно. Пустое значение означает отсутствие сопоставимого результата. Время генерации относится к сохранённым ответам и не включает тайм-ауты. Столбцы с запуском включают старт дочернего процесса и компиляцию, но исключают генерацию, проверку и загрузку сделанных ранее записей. В режиме AC численная линеаризация U-CUDA дополнена решением частотной системы в NumPy.</p></details></section>
-@@REPETITIONS@@<a href="comparison.csv">Все замеры CSV</a><a href="channels.csv">По каналам CSV</a><a href="summary.json">Сводка JSON</a>
+@@REPETITIONS@@<a href="comparison.csv">Все замеры CSV</a><a href="channels.csv">По каналам CSV</a>@@DYNAMICS@@<a href="summary.json">Сводка JSON</a>
 <div class="controls"><input id="query" aria-label="Поиск по схеме" placeholder="Название схемы"><select id="state" aria-label="Результат"><option value="">Все результаты</option>@@OPTIONS@@</select><span id="visible"></span></div>
 <div class="scroll"><table><thead><tr><th>Схема</th><th>Проверка формул</th><th>Сохранённая модель</th><th>Метод</th><th>Точек</th><th>Размер</th><th>ng · В</th><th>U · В</th><th>Модель · В</th><th>ng · с</th><th>U · с</th><th>Модель · с</th><th>Модель CUDA · с</th></tr></thead>@@ROWS@@</table></div></main>
 <script>const query=document.getElementById('query'),state=document.getElementById('state');

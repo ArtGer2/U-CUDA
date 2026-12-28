@@ -35,13 +35,18 @@ def reference(d, stage, timeout=1400):
 
 def strict_reference(d, notify=print):
     # For stiff transients, leave time for a second integration method when the first stalls.
-    tran = read(d / "case.json")["h"]
+    config = read(d / "case.json")
+    tran = config["h"]
     normal = d / "ng.time.json"
     budget = min(1400, max(60, 40 * read(normal)["seconds"])) if tran and normal.exists() else 1400
+    # Interactive import already has a complete solution. Limit speculative
+    # refinement, never truncate the requested interval or relax tolerances.
+    if config.get("verify_native"):
+        budget = min(budget, 180)
     try:
         reference(d, "fine", timeout=budget)
     except RuntimeError:
-        if not tran or (read(d / "fine.time.json")["exit"] == 124 and budget == 1400):
+        if not tran or (read(d / "fine.time.json")["exit"] == 124 and budget in (180, 1400)):
             raise
         for ext in (".log", ".time.json", ".cir", ".npz", ".json"):
             path = d / ("fine" + ext)

@@ -746,6 +746,7 @@ struct Builder {
         bool capacitor = false;
     };
     std::map<std::string, std::string> fixed_rails;
+    std::map<std::string, double> linear_caps;
     std::vector<Edge> v_edges;                        // C и ветви, заданные напряжением
 
     int n_r = 0, n_c = 0, n_l = 0, n_src = 0, n_ctl = 0, n_nullor = 0, n_b = 0, n_x = 0;
@@ -1063,7 +1064,26 @@ struct Builder {
             if (ph != 0.0) e += " + " + fmt(ph * kPi / 180.0);
             return e + "))";
         }
-        if (kind == "am") {   // AM(VA VO MF FC TD): VA (VO + sin(2 pi MF tt)) sin(2 pi FC tt), tt = t - TD, 0 до TD
+        // The KiCad ngspice build uses AM(VO VA VMA MF FC [TD]).
+        // The initial DC sample can differ from the right limit of the waveform.
+        auto modulated = [&](const std::string& expr, double td) {
+            if (!opt.verify_transient || deck.uic) return expr;
+            const auto start = fmt(td > 0 ? td : (tstep > 0 ? tstep : 1.) * 1.e-12);
+            return "(" + fmt(dc) + "+(0.5+0.5*copysign(1,t-" + start + "))*(" + expr + "-(" + fmt(dc) + ")))";
+        };
+        if (kind == "am" && opt.verify_transient) {
+            if (a.size() < 5 || a.size() > 6 || arg(5, 0.) < 0.)
+                fail(at + "expected AM(VO VA VMA MF FC [TD])");
+            const double td = arg(5, 0.);
+            const auto tt = "(t-" + fmt(td) + ")";
+            const auto expr = "(" + param(name + "_vo", a[0]) + "+(" + param(name + "_va", a[1])
+                            + "+" + param(name + "_vma", a[2]) + "*sin(" + fmt(2*kPi*a[3]) + "*" + tt
+                            + "))*sin(" + fmt(2*kPi*a[4]) + "*" + tt + "))";
+            if (deck.uic && td > 0)
+                return "((0.5+0.5*copysign(1,t-" + fmt(td) + "))*" + expr + ")";
+            return modulated(expr, td);
+        }
+        if (kind == "am") {   // Preserve the legacy Phase waveform syntax.
             if (a.size() < 4) fail(at + "AM needs VA VO MF FC");
             const double td = arg(4, 0.0);
             const std::string tt = td == 0.0 ? std::string("t") : "max(t - " + fmt(td) + ", 0)";
@@ -1073,8 +1093,10 @@ struct Builder {
         if (kind == "sffm") {   // SFFM(VO VA FC MDI FS): VO + VA sin(2 pi FC t + MDI sin(2 pi FS t))
             if (a.size() < 2) fail(at + "SFFM needs VO and VA");
             const double fc = arg(2, tstop > 0.0 ? 1.0 / tstop : 0.0), mdi = arg(3, 0.0), fs = arg(4, fc);
-            return "(" + param(name + "_vo", a[0]) + " + " + param(name + "_va", a[1]) + "*sin(" + fmt(2.0 * kPi * fc)
-                 + "*t + " + fmt(mdi) + "*sin(" + fmt(2.0 * kPi * fs) + "*t)))";
+            if (opt.verify_transient && a.size() > 5) fail(at + "unsupported SFFM phase arguments");
+            const auto expr = "(" + param(name + "_vo", a[0]) + " + " + param(name + "_va", a[1]) + "*sin(" + fmt(2.0 * kPi * fc)
+                            + "*t + " + fmt(mdi) + "*sin(" + fmt(2.0 * kPi * fs) + "*t)))";
+            return modulated(expr, 0.);
         }
         if (kind == "pulse") {
             if (a.size() < 2) fail(at + "PULSE needs at least V1 and V2");
@@ -1232,7 +1254,7 @@ struct Builder {
         const Model& src = *found;
         const std::string& ty = src.type;
         const std::string k = kind;
-        const bool ok = k == "vdmos" ? ty == k : k == "d" ? ty == "d" : k == "npn" ? (ty == "npn" || ty == "pnp")
+        const bool ok = (k == "vdmos" || k == "sw" || k == "gain" || k == "vswitch") ? ty == k : k == "d" ? ty == "d" : k == "npn" ? (ty == "npn" || ty == "pnp")
                       : k == "nmos" ? (ty == "nmos" || ty == "pmos") : (ty == "njf" || ty == "pjf");
         if (!ok) fail(at + "model " + name + " has type " + ty);
         const std::string key = (src.in_subckt ? owner->prefix : std::string()) + lower(name);
@@ -1294,6 +1316,8 @@ struct Builder {
             if ((m.type == "vdmos" && (kv.first == "ron" || kv.first == "qg"))
                 || kv.first == "mfg" || kv.first == "type" || kv.first == "icrating" || kv.first == "vceo"
                 || kv.first == "vds" || kv.first == "iave" || kv.first == "vpk") continue;   // справочные поля
+            else if (opt.verify_transient && !opt.ideal_diodes && m.type == "d" && m.p.count("bv")
+                     && (kv.first == "bv" || kv.first == "ibv")) continue;
             else if (std::find(ignored.begin(), ignored.end(), kv.first) != ignored.end()) skip += " " + kv.first;
             else if (std::find(keys.begin(), keys.end(), kv.first) == keys.end()) skip += " " + kv.first + "(?)";
         if (!skip.empty()) notes.push_back("model " + m.name + ": not modelled:" + skip);
@@ -1531,6 +1555,7 @@ struct Builder {
             double v0 = 0.0;
             const bool has = ic_of(&v0);
             capacitor(name, a, b, elem_param(name, cv), has, v0);
+            if (cv > 0 && deck.uic && opt.verify_transient) linear_caps[xs.back()] = cv;
             ++n_c;
             break;
         }
@@ -1538,8 +1563,25 @@ struct Builder {
             need(4);
             const int a = node_of(t[1], c), k = node_of(t[2], c);
             const Model& m = model(t[3], "d", at, c);
-            const double area = t.size() > 4 && t[4] != "=" && lower(t[4]) != "off" && lower(t[4]) != "ic"
-                              ? eval_value(lower(t[4]) == "area" && t.size() > 6 ? t[6] : t[4], *c.scope) : 1.0;
+            // AREA scales a junction, M places complete instances in parallel.
+            // At the same temperature this scales Is/Cjo by AREA*M and Rs inversely.
+            double area = 1., parallel = 1.;
+            for (size_t i = 4; i < t.size();) {
+                const auto k = lower(t[i]);
+                const bool assigned = i + 2 < t.size() && t[i+1] == "=";
+                if (k == "area" || k == "m") {
+                    if (!assigned) fail(at + "missing diode " + k);
+                    (k == "area" ? area : parallel) = eval_value(t[i+2], *c.scope);
+                } else if (i == 4 && !assigned && k != "off" && k != "ic") {
+                    area = eval_value(t[i], *c.scope);
+                } else if (k != "off" && k != "ic") {
+                    notes.push_back(at + "ignored diode parameter " + t[i]);
+                }
+                i += assigned ? 3 : 1;
+            }
+            if (!(area > 0 && parallel > 0 && area * parallel > 0 && std::isfinite(area * parallel)))
+                fail(at + "diode area and m must be finite and positive");
+            area *= parallel;
             auto sc = [&](const std::string& p) { return area == 1.0 ? p : "(" + fmt(area) + "*" + p + ")"; };
             const bool caps = !opt.no_junction_caps;
             int j = a;
@@ -1562,7 +1604,20 @@ struct Builder {
                           : model_params(m, { "is", "n", "rs" }, { 1e-14, 1, 0 },
                                          { "cjo", "vj", "m", "fc", "bv", "ibv", "tt", "eg", "xti", "kf", "af" });
                 j = internal(a, mp.count("rs") ? mp.at("rs") : std::string(), name, "a", area);
-                current(j, k, diode_current(vdiff(j, k), sc(mp.at("is")), mp.at("n"), limit));
+                const auto vd = vdiff(j, k);
+                std::string id = diode_current(vd, sc(mp.at("is")), mp.at("n"), limit);
+                if (opt.verify_transient && (m.bad.count("bv") || m.bad.count("ibv")))
+                    fail(at + "cannot evaluate BV or IBV");
+                if (opt.verify_transient && m.p.count("bv")) {
+                    // Set reverse current to IBV at the specified breakdown voltage.
+                    const double bv = mpv(m, "bv", 0), ibv = mpv(m, "ibv", 1.e-3);
+                    if (!(bv > 0 && ibv > 0 && mpv(m,"n",1.) > 0)) fail(at + "invalid BV, IBV or N");
+                    const auto reverse = "((-(" + vd + ")-" + fmt(bv) + ")/(" + mp.at("n")
+                                       + "*" + fmt(kDeviceVt) + "))";
+                    id = "(" + id + "-" + fmt(ibv*area) + "*" + dev_explim(reverse) + ")";
+                    notes.push_back(at + "reverse breakdown at BV with IBV included");
+                }
+                current(j, k, id);
             }
             conduct(j, k);
             if (caps && (mp.count("cjo") || mp.count("tt"))) {
@@ -1860,7 +1915,16 @@ struct Builder {
             const Model& m = model(t[5], "nmos", at, c);
             const bool pch = m.type == "pmos";
             auto lv = m.p.find("level");
-            if (lv != m.p.end() && lv->second != 1.0)
+            const bool level3 = opt.verify_transient && lv != m.p.end() && lv->second == 3.;
+            if (level3) {
+                for (const auto& kv : m.raw)
+                    if (kv.first != "level" && kv.first != "kp" && kv.first != "vto" &&
+                        kv.first != "theta" && kv.first != "rd" && kv.first != "rs" &&
+                        kv.first != "cgso" && kv.first != "cgdo")
+                        fail(at + "unsupported LEVEL 3 correction " + kv.first);
+                if (!m.p.count("vto") || !(mpv(m,"kp",0) > 0) || mpv(m,"theta",0) < 0 ||
+                    !m.bad.empty() || !m.flags.empty()) fail(at + "invalid LEVEL 3 parameters");
+            } else if (lv != m.p.end() && lv->second != 1.0)
                 fail(at + "MOSFET model " + m.name + ": LEVEL " + fmt_short(lv->second) + " is not supported (level 1 only)");
             double W = 100e-6, L = 100e-6, mult = 1.0;
             for (size_t i = 6; i + 2 < t.size(); ++i) {
@@ -1871,8 +1935,12 @@ struct Builder {
                 else if (k == "m") mult = eval_value(t[i + 2], *c.scope);
             }
             if (!(W > 0) || !(L > 0)) fail(at + "W and L must be > 0");
-            const auto& mp = model_params(m, { "vto", "kp", "lambda", "gamma", "phi", "rd", "rs", "cgso", "cgdo" },
-                                          { 0, 2e-5, 0, 0, 0, 0, 0, 0, 0 },
+            if (opt.verify_transient && !(mult > 0.)) fail(at + "invalid MOSFET multiplier");
+            std::vector<std::string> keys{ "vto", "kp", "lambda", "gamma", "phi", "rd", "rs", "cgso", "cgdo" };
+            if (level3) keys.emplace_back("theta");
+            std::vector<double> defaults(keys.size(), 0.);
+            defaults[1] = 2.e-5;
+            const auto& mp = model_params(m, keys, defaults,
                                           { "level", "tox", "u0", "uo", "ld", "nsub", "nss", "nfs", "tpg", "xj", "js", "is",
                                             "pb", "cj", "mj", "cjsw", "mjsw", "fc", "cbd", "cbs", "cgbo", "rsh", "kf", "af",
                                             "tnom" });
@@ -1893,8 +1961,19 @@ struct Builder {
                 vtd = mosfet_threshold(vt0, mp.at("gamma"), phi, vbd);
             }
             const std::string beta = "(" + fmt(mult * W / (2 * L)) + "*" + mp.at("kp") + ")";
-            const std::string id = mosfet_drain_current(vgs, vds, vgd, vts, vtd, beta, opt_p("lambda"));
+            const std::string effective = level3 && mp.count("theta")
+                ? "(" + beta + "/(1+" + mp.at("theta") + "*max(0,max(" + vgs + "," + vgd + ")-" + vt0 + ")))"
+                : beta;
+            const std::string id = mosfet_drain_current(vgs, vds, vgd, vts, vtd, effective, opt_p("lambda"));
             if (pch) current(ns, nd, id); else current(nd, ns, id);
+            if (opt.verify_transient) {
+                // Include source/drain junction leakage and gmin in DC and transient.
+                for (int end : {nd, ns}) if (end != nb) {
+                    const int an = pch ? end : nb, ca = pch ? nb : end;
+                    current(an, ca, diode_current(vdiff(an, ca), fmt(mult*mpv(m,"is",1.e-14)), "1"));
+                    conduct(an, ca);
+                }
+            }
             conduct(nd, ns);
             // Затвор изолирован: тока нет, но ёмкости перекрытия CGSO / CGDO (на единицу ширины) — постоянные.
             if (!opt.no_junction_caps && mp.count("cgso")) capacitor(name + "_cgs", ng, ns, "(" + fmt(mult * W) + "*" + mp.at("cgso") + ")", false, 0.0);
@@ -1924,6 +2003,48 @@ struct Builder {
         }
         case 'z':
             fail(at + "MESFET is not supported yet");
+        case 's': {
+            if (!opt.verify_transient || t.size() != 6)
+                throw PhaseDevice(at + "switch requires event simulation");
+            const auto* def = find_model(t[5], c);
+            if (def && def->type == "vswitch") {
+                const auto& m = model(t[5], "vswitch", at, c);
+                for (const auto& kv : m.p)
+                    if (kv.first != "von" && kv.first != "voff" && kv.first != "ron" && kv.first != "roff")
+                        throw PhaseDevice(at + "unsupported VSWITCH parameter " + kv.first);
+                const double on = mpv(m,"ron",1.), off = mpv(m,"roff",1.e6);
+                const double lo = mpv(m,"voff",0.), hi = mpv(m,"von",1.);
+                if (!m.bad.empty() || !m.flags.empty() || !(on > 0 && off > 0) || hi == lo)
+                    fail(at + "invalid VSWITCH parameters");
+                const int a = node_of(t[1],c), b = node_of(t[2],c);
+                const int cp = node_of(t[3],c), cm = node_of(t[4],c);
+                const auto u = "min(1,max(0,(" + vdiff(cp,cm) + "-(" + fmt(lo) + "))/(" + fmt(hi-lo) + ")))";
+                const auto mix = "(" + u + "^2*(3-2*" + u + "))";
+                current(a,b,vdiff(a,b) + "*exp(" + fmt(-std::log(off)) + "+(" +
+                        fmt(std::log(off)-std::log(on)) + ")*" + mix + ")");
+                conduct(a,b);
+                ++n_dev;
+                break;
+            }
+            const auto& m = model(t[5], "sw", at, c);
+            if (!m.bad.empty() || !m.flags.empty() || mpv(m, "vh", 0) != 0)
+                throw PhaseDevice(at + "switch with memory needs ngspice");
+            for (const auto& kv : m.p)
+                if (kv.first != "vt" && kv.first != "vh" && kv.first != "ron" && kv.first != "roff")
+                    throw PhaseDevice(at + "unsupported switch parameter " + kv.first);
+            const double on = mpv(m, "ron", 1.), off = mpv(m, "roff", 1e12), vt = mpv(m, "vt", 0.);
+            if (!(on > 0 && off > 0 && std::isfinite(on) && std::isfinite(off) && std::isfinite(vt)))
+                fail(at + "invalid switch model");
+            const int a = node_of(t[1], c), b = node_of(t[2], c);
+            const int cp = node_of(t[3], c), cm = node_of(t[4], c);
+            const auto& p = ideal_params(m, {{"ron",on}, {"roff",off}, {"vt",vt}});
+            const auto high = "(0.5+0.5*copysign(1," + vdiff(cp,cm) + "-" + p.at("vt") + "))";
+            current(a, b, vdiff(a,b) + "/(" + high + "*" + p.at("ron") +
+                          "+(1-" + high + ")*" + p.at("roff") + ")");
+            conduct(a,b);
+            ++n_dev;
+            break;
+        }
         case 'a': {
             need(4);
             const Ctx* owner = &c;
@@ -1935,6 +2056,24 @@ struct Builder {
                 const int op = node_of(t[5], c), om = node_of(t[6], c);
                 current(op, om, pwl_port(*m, *owner, vdiff(ip, im), at));
                 if ((op == ip && om == im) || (op == im && om == ip)) conduct(op, om);
+                ++n_b;
+                break;
+            }
+            if (m && m->type == "gain") {
+                // XSPICE scalar voltage ports. Do not silently drop limiters or current ports.
+                if (t.size() != 4 || t[1].find_first_of("%[]") != std::string::npos ||
+                    t[2].find_first_of("%[]") != std::string::npos)
+                    fail(at + "only single-ended XSPICE gain voltage ports are supported");
+                const auto& g = model(t.back(), "gain", at, c);
+                if (!g.bad.empty() || !g.flags.empty()) fail(at + "invalid gain model");
+                for (const auto& kv : g.p)
+                    if (kv.first != "gain" && kv.first != "in_offset" && kv.first != "out_offset")
+                        fail(at + "unsupported gain parameter " + kv.first);
+                const auto& p = ideal_params(g, {{"gain",mpv(g,"gain",1.)},
+                    {"in_offset",mpv(g,"in_offset",0.)}, {"out_offset",mpv(g,"out_offset",0.)}});
+                const auto in = V(node_of(t[1],c));
+                vbranch(key, name, node_of(t[2],c), -1, "((" + in + "+" + p.at("in_offset") +
+                        ")*" + p.at("gain") + "+" + p.at("out_offset") + ")");
                 ++n_b;
                 break;
             }
@@ -1966,7 +2105,6 @@ struct Builder {
             break;
         }
         default:
-            if (type == 's') throw PhaseDevice(at + "element type 's' is not supported");
             fail(at + "element type '" + std::string(1, type) + "' is not supported");
         }
     }
@@ -2064,6 +2202,8 @@ struct Builder {
     // changing the dynamics, branch currents or adding parasitic resistances.
     void expose_voltage_loops() {
         struct Link { int to; const Edge* edge; };
+        using Cycle = std::vector<std::pair<std::string, double>>;
+        std::vector<Cycle> cycles;
         std::vector<std::vector<Link>> tree(node_keys.size() + 1);
         std::vector<int> parent(tree.size());
         for (size_t i = 0; i < tree.size(); ++i) parent[i] = (int)i;
@@ -2094,8 +2234,10 @@ struct Builder {
                 }
             }
             std::string loop = "-" + e.voltage;
+            Cycle cycle{{e.voltage, -1.}};
             for (int n = b; n != a; n = prev[n].to) {
                 const auto& branch = *prev[n].edge;
+                cycle.emplace_back(branch.voltage, branch.b + 1 == n ? 1. : -1.);
                 loop += (branch.b + 1 == n ? " + (" : " - (");
                 const auto& v = branch.voltage;
                 for (size_t i = 0; i < v.size();) {
@@ -2110,7 +2252,33 @@ struct Builder {
                 loop += ")";
             }
             gs[e.row] = loop;
+            if (!linear_caps.empty() && std::all_of(cycle.begin(), cycle.end(),
+                    [&](const auto& entry) { return linear_caps.count(entry.first); }))
+                cycles.push_back(std::move(cycle));
         }
+        // A circulating charge changes each voltage by +/- dq/C, conserving
+        // total charge at every node. Revisit overlapping loops until KVL holds.
+        if (cycles.empty()) return;
+        std::map<std::string, double> volts;
+        for (auto& kv : linear_caps) volts[kv.first] = parse_num(ic.at(kv.first), 0.);
+        for (int pass = 0; pass < 256; ++pass) {
+            double worst = 0.;
+            for (const auto& cycle : cycles) {
+                double residual = 0, inv = 0;
+                for (const auto& [key, sign] : cycle) {
+                    residual += sign * volts.at(key);
+                    inv += 1. / linear_caps.at(key);
+                }
+                worst = std::max(worst, std::abs(residual));
+                for (const auto& [key, sign] : cycle)
+                    volts.at(key) -= sign * (residual / inv) / linear_caps.at(key);
+            }
+            if (worst < 1.e-13) {
+                for (const auto& kv : volts) ic[kv.first] = fmt_short(kv.second);
+                return;
+            }
+        }
+        fail("capacitor loop initial charge did not converge");
     }
 
     void loops() {
@@ -2300,7 +2468,7 @@ static bool import_native(const std::string& netlist, const SpiceImportOptions& 
         top.scope = &deck.global;
         for (const Card& c : deck.top) b.element(c, top);
         if (b.node_keys.empty()) throw SpiceError("the netlist has no elements");
-        if (b.xs.empty() && (b.n_mult || b.n_noise)) {
+        if (b.xs.empty() && (b.n_mult || b.n_noise || (opt.verify_transient && deck.tstop > 0))) {
             // Zero storage: retain the algebraic circuit, no fictitious R or C.
             // An auxiliary differential state is required by the DAE API.
             const auto v = b.uniq("aux_static");

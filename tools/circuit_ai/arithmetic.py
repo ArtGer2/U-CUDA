@@ -19,6 +19,7 @@ FUNCS = {
     "floor": np.floor,
     "tanh": np.tanh,
     "atan": np.arctan,
+    "copysign": np.copysign,
     "min": np.minimum,
     "max": np.maximum,
 }
@@ -82,6 +83,10 @@ def walk(node, env, render=True, depth=0):
     ):
         name = node.func.id
         args = [child(a) for a in node.args]
+        if name == "copysign":
+            if len(args) != 2:
+                raise ValueError("wrong function arity")
+            return "copysign(" + ",".join(args) + ")" if render else np.copysign(*args)
         if name in ("min", "max") and len(args) >= 2:
             x = args[0]
             for y in args[1:]:

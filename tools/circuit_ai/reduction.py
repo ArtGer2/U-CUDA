@@ -134,6 +134,15 @@ def tree_size(n):
     return sum(3 if numeric(v) and math.copysign(1, v.value) < 0 else 1 for v in ast.walk(n))
 
 
+def sparse_order(s, names):
+    """Try low fan-out unknowns first. Count only whole variable names."""
+    import re
+    from collections import Counter
+
+    uses = Counter(re.findall(r"[a-zA-Z_]\w*", s["equations"]))
+    return sorted(names, key=lambda x: uses[x])
+
+
 def eliminate(d, order):
     s, names = system(d)
     case = read(d / "case.json")
@@ -182,7 +191,11 @@ def eliminate(d, order):
             anew = [substitute(n, replace) for j, n in enumerate(alg) if j != i]
             dnew = {name: substitute(n, replace) for name, n in dyn.items()}
             onew = {name: substitute(n, replace) for name, n in outputs.items()}
-            if any(tree_size(e) > 545 for e in [*anew, *dnew.values(), *onew.values()]):
+            changed = [*anew, *dnew.values(), *onew.values()]
+            if any(tree_size(e) > 545 for e in changed):
+                continue
+            # Do not let an early pivot make the remaining system unrenderable.
+            if any(len(ast.unparse(e)) > 4000 for e in [expr, *changed] if tree_size(e) > 175):
                 continue
             names.remove(k)
             alg = anew

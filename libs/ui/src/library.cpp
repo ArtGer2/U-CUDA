@@ -54,6 +54,7 @@ void draw_library_editor(AppModel& model, SystemLibrary& lib,
         // уравнения, переменные, параметры (номиналы) и НУ ниже.
         {
             AppModel::DaeEditorState& cst = model.dae_editor;
+            bool verify_source = false;
             ImGui::Text("Circuit:"); ImGui::SameLine();
             item_w(-ImGui::GetFontSize() * 15.0f);
             InputTextStr("##dae_circuit", buf.circuit_source);
@@ -63,16 +64,29 @@ void draw_library_editor(AppModel& model, SystemLibrary& lib,
             ImGui::SameLine();
             if (ImGui::Button("Open...##dae_circuit") && cb.pick_open_file_circuit) {
                 const std::string p = cb.pick_open_file_circuit();
-                if (!p.empty()) { buf.circuit_source = p; cst.circuit_import_now = true; }
+                if (!p.empty()) {
+                    buf.circuit_source = p;
+                    cst.circuit_import_now = true;
+                    verify_source = cst.verify_on_open;
+                }
             }
             ImGui::SameLine();
             ImGui::BeginDisabled(buf.circuit_source.empty());
-            if (ImGui::Button("Re-read##dae_circuit")) cst.circuit_import_now = true;
+            if (ImGui::Button("Re-read##dae_circuit")) {
+                cst.circuit_import_now = true;
+                verify_source = cst.verify_on_open;
+            }
             ImGui::EndDisabled();
             ImGui::SameLine();
             ImGui::Checkbox("Watch##dae_circuit", &cst.circuit_watch);
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("Re-import when the source or a SPICE include changes (checked once a second).");
+            if (cb.verify_circuit) {
+                ImGui::Checkbox("Verify on open##dae_circuit", &cst.verify_on_open);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Open and Re-read start a local ngspice check on the source file.\n"
+                                      "Trusted files only. No cloud requests. Watch and manual edits are not verified.");
+            }
             ImGui::BeginDisabled(buf.circuit_ngspice);
             // ОУ: как есть (их .subckt из netlist'а) или идеальные; копия на идеальных — отдельной записью.
             if (ImGui::Checkbox("Ideal op-amps##dae_circuit", &buf.circuit_ideal_opamps) && !buf.circuit_source.empty())
@@ -147,12 +161,12 @@ void draw_library_editor(AppModel& model, SystemLibrary& lib,
             ImGui::EndDisabled();
             if (cb.open_circuit_ai && cb.read_circuit_ai_copy) {
                 try {
-                    if (ImGui::Button("AI optimize...##dae_circuit"))
+                    if (ImGui::Button("Check / optimize...##dae_circuit"))
                         cst.circuit_error = cb.open_circuit_ai(buf.circuit_source);
                     if (ImGui::IsItemHovered())
                         ImGui::SetTooltip("Open the optional optimizer. Choose a provider and review the circuit before sending.");
                     ImGui::SameLine();
-                    if (ImGui::Button("Import AI copy...##dae_circuit")) {
+                    if (ImGui::Button("Import checked copy...##dae_circuit")) {
                         const std::string text = cb.read_circuit_ai_copy();
                         if (!text.empty()) {
                             const auto rec = record_from_json(text);
@@ -187,6 +201,16 @@ void draw_library_editor(AppModel& model, SystemLibrary& lib,
                 std::string rep, e;
                 if (buf.import_circuit(&rep, &e)) { cst.circuit_report = rep; cst.circuit_error.clear(); }
                 else cst.circuit_error = "Import failed: " + e;
+                if (verify_source && cb.verify_circuit) {
+                    try {
+                        const auto problem = cb.verify_circuit(buf.circuit_source);
+                        if (problem.empty())
+                            cst.circuit_report += "\nLocal check started. The draft is unverified. Use the checked copy or model.ucmodel.";
+                        else cst.circuit_error += "\nVerification unavailable: " + problem;
+                    } catch (const std::exception& ex) {
+                        cst.circuit_error += std::string("\nVerification unavailable: ") + ex.what();
+                    }
+                }
                 if (!cst.circuit_error.empty()) buf.poll_circuit_files(true);
             }
             if (!add_new && model.edit_original_name == model.loaded_name && buf.circuit_reimported)

@@ -66,10 +66,21 @@ def plot(d):
         curves[base["native"]["engine"]] = u
     channels = None
     label = ""
-    if "error" in result:
+    if result.get("selection", {}).get("chosen") == "events":
+        from events import solve
+
+        label = "Событийная модель CPU"
+        curves[label] = solve(read(d / "events.json"), c, t)
+        channels = result["error"]["channels"]
+    elif "error" in result:
         m = Model(read(d / f"answer-{result['attempt']}.json")["answer"], c, None)
         ai, _ = measurements(d, c, "candidate", t, m, interpolate=dense)
-        label = "ИИ" if result["status"] == "verified" else "ИИ · не принято"
+        choice = result.get("selection", {}).get("chosen")
+        label = "Сокращение ДАУ" if choice in ("original", "sparse", "ngspice", "native") else "ИИ"
+        if choice == "equilibrium":
+            label = "Нулевое равновесие"
+        if result["status"] != "verified":
+            label += " · не принято"
         curves[label] = ai
         channels = result["error"]["channels"]
     elif "native" in base and not base["native"]["delegated"]:

@@ -55,7 +55,372 @@ class CircuitFixture(unittest.TestCase):
         return raw
 
 
+class StatisticalVerification(CircuitFixture):
+    @staticmethod
+    def series():
+        t = 2*np.pi*np.arange(20480)/64
+        y = np.column_stack((np.cos(t), np.sin(t)))
+        return y, np.roll(y, 8, axis=0)
+
+    def test_equivalence_and_direction(self):
+        from statistical_check import assess
+
+        ref, ng = self.series()
+        x = np.roll(ref, -8, axis=0)
+        def check(a):
+            return assess(a, ng, ref, ["u", "v"], {"ok": True})
+
+        stats = check(x)
+        self.assertEqual(stats["status"], "similar")
+        self.assertEqual(stats["uncertainty"], check(x)["uncertainty"])
+        self.assertEqual(stats["samples"], 19456)
+        self.assertFalse(stats["strict"])
+        reverse = check(x[::-1])
+        self.assertEqual(reverse["status"], "different")
+        self.assertIn("lagged_covariance", reverse["local"]["failed"])
+        self.assertEqual(check(x*2)["status"], "different")
+        jump = x.copy()
+        jump[8000:13200, 1] += 1
+        self.assertIn("window_w1", check(jump)["local"]["failed"])
+        self.assertEqual(check(x[:-1])["status"], "not_applicable")
+        x[200, 0] = np.nan
+        self.assertEqual(check(x)["status"], "not_applicable")
+
+    def test_uncertainty_and_inadequate_controls(self):
+        from statistical_check import assess, bounds
+
+        ref, ng = self.series()
+        names = ["x","y"]
+        self.assertIsNone(bounds(ref, ref, len(ref)//10))
+        self.assertEqual(assess(ref, ng, ref, names, {"ok": False})["status"], "inconclusive")
+        self.assertEqual(assess(ref, ng*3, ref, names, {"ok": True})["status"], "inconclusive")
+        self.assertEqual(assess(ng, ref, ref, names, {"ok": True})["status"], "not_applicable")
+        self.assertEqual(assess(ref[:1024], ng[:1024], ref[:1024], names, {"ok": True})["status"], "not_applicable")
+        a = np.column_stack((ref, np.zeros(len(ref))))
+        b = a.copy()
+        b[-1, 2] += .1
+        self.assertEqual(assess(b, a, a, names+["z"], {"ok": True})["status"], "different")
+
+    def test_separate_statistical_replay(self):
+        from flow import finalize, run_local
+        from statistical_check import assess
+
+        ref, ng = self.series()
+        names = ["u","v"]
+        c = dict(self.c, verify_native=True, count=len(ref), stop=len(ref)*1e-6, nodes=names)
+        write(self.d / "case.json", c)
+        for tag, y in (("ng", ng), ("fine", ref)):
+            write(self.d / (tag + ".json"), {"raw":len(y)})
+            np.savez(self.d / (tag + ".npz"), t=np.arange(1, len(ref)+1)*c["h"], y=y)
+        err = compare(ng, ref, names)
+        err.update(coverage=dict(start=0., stop=c["stop"], substeps=1))
+        write(self.d / "base.json", dict(fine=True, native=dict(error=err, delegated=False)))
+        write(self.d / "result.json", dict(status="drift", selection=dict(chosen="ngspice", statistics="similar")))
+        stats = assess(ng, ng, ref, names, {"ok":True})
+        stats.update(source="native", stop_s=c["stop"], step_s=c["h"])
+        evidence = self.d / "statistics.json"
+        write(evidence, stats)
+        self.assertIsNone(finalize(self.d))
+        self.assertEqual(read(self.d / "model.ucmodel")["route"], "fine")
+        alt = self.d / "statistical.ucmodel"
+        self.assertEqual(read(alt)["route"], "statistical")
+        self.assertFalse(list(self.d.glob("*.ucuda.json")))
+        write(evidence, dict(stats, status="inconclusive"))
+        with self.assertRaises(ValueError):
+            run_local(alt, self.root / "stale")
+        finalize(self.d)
+        self.assertFalse(alt.exists())
+
+    def test_zero_equilibrium_requires_unforced_net(self):
+        from automatic import unforced
+
+        write(self.d / "bias.json", {"out": 0., "g": 0.})
+        original = "m1 out g 0 fet\n.model fet vdmosn ( )\nc1 out 0 1u\n.tran 1u 20u\n.end"
+        def check(deck):
+            (self.d / "expanded.cir").write_text(deck)
+            return unforced(self.d, self.c)
+
+        self.assertTrue(check(original))
+        self.assertFalse(check("v1 g 0 pulse(0 1 1u 1u 1u 1u 4u)\n"+original))
+        self.assertFalse(check(original.replace("1u\n.tran","1u ic=1\n.tran")))
+        self.assertFalse(check(original.replace("20u","20u uic")))
+        write(self.d / "bias.json", {"out": 1.})
+        self.assertFalse(check(original))
+
+    def test_adc_breakpoints_ignore_outputs(self):
+        from events import adc_breakpoints
+
+        deck = ("v1 x 0 pulse(0 5 1u 1u 1u 10u 24u)\na1 [x] [b] cmp\n"
+                ".model cmp adc_bridge(in_low=.3 in_high=3.5)\n.tran 1u 20u\n.end")
+        t = adc_breakpoints(deck, self.c)
+        self.assertEqual(len(t), 8)
+        np.testing.assert_allclose(t[::2], np.array([1.06, 1.7, 12.3, 12.94])*1e-6, atol=1e-15)
+        self.assertTrue(np.all(np.diff(t)>0))
+        self.assertEqual(adc_breakpoints(deck, dict(self.c, h=0)), [])
+        self.assertEqual(adc_breakpoints(deck.replace("pulse", "bad"), self.c), [])
+
+    def test_longer_observation_preserves_original_step_and_initial_conditions(self):
+        from long_observation import extended_case
+
+        c = dict(self.c, verify_native=True)
+        net = "C1 x 0 1u IC=1\n.tran 1u 20u 0 0.1u UIC\n.end"
+        cfg, new = extended_case(c, net, 4)
+        self.assertEqual(new, net.replace("20u", str(c["stop"] * 4)))
+        self.assertEqual(cfg["h"], c["h"])
+        self.assertEqual(cfg["count"], 80)
+        self.assertEqual(c["count"], 20)
+        self.assertEqual(extended_case(c, "* Vkick x 0 PULSE(0 1)\n"+net, 4)[0], cfg)
+        with self.assertRaises(ValueError):
+            extended_case(c, "V1 x 0 SIN(0 1 1k)\n"+net, 4)
+        with self.assertRaises(ValueError):
+            extended_case(dict(c, noise=True), net, 16)
+        with self.assertRaises(ValueError):
+            extended_case(c, net, 1000000)
+
+
+class P0(CircuitFixture):
+    def test_schmitt_thresholds(self):
+        from events import edges, source
+
+        times = edges(source("sin(0 1 1k)"), -.3, .3, .001)
+        first = np.arcsin(.3) / (2000*np.pi)
+        self.assertEqual([v for _, v in times], [0, 1, 0])
+        np.testing.assert_allclose([t for t, _ in times[1:]], [first, first+.0005])
+        self.assertEqual(edges(source("pwl(0 0 1 2 2 1 3 2 4 0)"), .5, 1.5, 4),
+                         [(0., 0), (.75, 1), (3.75, 0)])
+
+    def test_switch_split_between_samples_and_replay(self):
+        from automatic import finish
+        from events import solve
+        from flow import finalize, run_local
+
+        deck = ("v1 p 0 1\nv2 ctl 0 pwl(0 0 3u 1)\ns1 p out ctl 0 sw1\n"
+                ".model sw1 sw(ron=1 roff=1meg vt=0.4 vh=0.1)\nc1 out 0 1u\n.tran 1u 20u uic\n.end")
+        (self.d / "expanded.cir").write_text(deck)
+        t = np.arange(1, 21)*1e-6
+        raw = np.r_[0., 1e-6, 1.5e-6, t[1:]]
+        def exact(grid):
+            return -np.expm1(-(np.minimum(grid, 1.5e-6) + np.maximum(grid-1.5e-6, 0)*1e6))[:, None]
+        np.testing.assert_allclose(solve({"deck":deck}, self.c, t), exact(t))
+        for tag in ("ng", "fine"):
+            write(self.d / (tag + ".json"), {"raw": len(raw)})
+            np.savez(self.d / (tag + ".npz"), t=t, y=exact(t), raw_t=raw, raw_y=exact(raw))
+        write(self.d / "base.json", dict(fine=True))
+        with patch("evaluate.evaluate") as ask:
+            r = finish(self.d, None, dict(selection={"chosen": "ngspice"}), print, lambda: False, SOL)
+            ask.assert_not_called()
+        self.assertEqual(r["selection"]["chosen"], "events")
+        self.assertIsNone(finalize(self.d))
+        self.assertFalse(list(self.d.glob("*.ucuda.json")))
+        _, y = run_local(self.d / "model.ucmodel", self.root / "replay")
+        np.testing.assert_allclose(y, exact(t))
+
+    def test_logic_state_and_pwm(self):
+        from events import solve
+
+        clock = "vclk clk 0 pulse(0 1 1u 1u 1u 2u 8u)\na1 [clk] [c] adc\n.model adc adc_bridge(in_low=.2 in_high=.8)\n"
+        dac = "a4 [z] [out] dac\n.model dac dac_bridge(out_low=0 out_high=5 t_rise=1n t_fall=1n)\n"
+        table = {"states.in": ["0 0s 1 -> 1", "1 1s 1 -> 0"]}
+        t = np.array([0., 3., 7., 11.])*1e-6
+        for deck, values in [
+            (clock + "a3 c z inv\n.model inv d_inverter()\n", [5, 0, 5, 0]),
+            (clock + "a2 [one] c zero [z] ff\n.model ff d_state(state_file=\"states.in\")\n"
+             "a3 one up\n.model up d_pullup()\na5 zero down\n.model down d_pulldown()\n", [0, 5, 5, 0]),
+            ("v1 input 0 .5\na2 %vd input 0 z pwm\n.model pwm d_pwm(cntl_array=[0 1] "
+             "dc_array=[.1 .9] frequency=100k)\n", [0, 0, 5, 0]),
+        ]:
+            program = {"deck": dac+deck, "tables": table}
+            np.testing.assert_allclose(solve(program, self.c, t)[:, 0], values)
+        with self.assertRaises(ValueError):
+            solve({"deck": dac + "a3 z z inv\n.model inv d_inverter()", "tables": {}}, self.c, t)
+
+    def test_hybrid_gate_and_no_overwrite(self):
+        from automatic import finish
+
+        def check(choice):
+            return finish(self.d, None, dict(selection={"chosen": choice}), print, lambda: False, SOL)
+        saved = self.d / "answer-1.json"
+        write(saved, {"local": True})
+        with patch("evaluate.evaluate") as ask:
+            write(self.d / "base.json", dict(fine=False))
+            check("ngspice")
+            write(self.d / "base.json", dict(fine=True))
+            check("native")
+            check("sparse")
+            for flag in ("noise", "negative"):
+                write(self.d / "case.json", dict(self.c, **{flag: True}))
+                check("ngspice")
+            write(self.d / "case.json", self.c)
+            ask.assert_not_called()
+            ask.return_value = dict(status="verified", attempt=1, wall_s=.1)
+            self.assertEqual(check("ngspice")["selection"]["chosen"], "ngspice")
+            self.assertEqual(read(saved), {"local": True})
+            ask.side_effect = RuntimeError("offline")
+            self.assertEqual(check("ngspice")["selection"]["chosen"], "ngspice")
+            ask.side_effect = InterruptedError("Stopped")
+            with self.assertRaises(InterruptedError):
+                check("ngspice")
+
+    def test_hybrid_expression_or_stale_cache(self):
+        from automatic import finish
+        from flow import finalize, run_local
+
+        t = np.arange(1,21)*1e-6
+        raw = np.r_[0.,t]
+        for tag in ("ng", "fine"):
+            write(self.d / (tag + ".json"), {"raw": len(raw)})
+            np.savez(self.d / (tag + ".npz"), t=t, y=np.exp(-1000*t[:,None]),
+                     raw_t=raw, raw_y=np.exp(-1000*raw[:,None]))
+        write(self.d / "base.json", dict(fine=True))
+        choice = lambda: dict(selection={"chosen": "ngspice"})
+        with patch("providers.codex", return_value=dict(answer(), states=[], outputs=[{"name":"out","expr":"exp(-1000*t)"}])) as ask:
+            old = self.root / "no-cache"
+            r = finish(self.d, None, choice(), print, lambda: False, SOL, cache=old)
+            self.assertEqual(r["selection"]["chosen"], "ngspice")
+            ask.assert_not_called()
+            r = finish(self.d, None, choice(), print, lambda: False, SOL)
+            self.assertEqual(r["selection"]["chosen"], "sol")
+            ask.assert_called_once()
+        finalize(self.d)
+        _, y = run_local(self.d / "model.ucmodel", self.root / "replay")
+        np.testing.assert_allclose(y[:,0], np.exp(-1000*t))
+
+    def test_dynamics_diagnostic_only(self):
+        from dynamics import metrics
+
+        t = np.arange(1536) * .001
+        ref = np.stack((np.sin(60*t), np.cos(60*t)), axis=1)
+        same = metrics(ref, ref, ["u","v"], .001, True)
+        self.assertTrue(same["similar"])
+        self.assertEqual(same["portrait_tv"], 0)
+        self.assertIsNotNone(same["divergence"])
+        self.assertFalse(metrics(ref, ref, ["u","v"], .001, False)["similar"])
+        changed = metrics(ref*3, ref, ["u","v"], .001, True)
+        self.assertFalse(changed["similar"])
+        self.assertGreater(changed["wasserstein_sigma"], 1.)
+        with self.assertRaises(ValueError):
+            metrics(ref[:50], ref[:50], ["u","v"], .001, True)
+
+
 class Circuit(CircuitFixture):
+    def test_select_verified_local_route(self):
+        from automatic import choose, eligible, measure
+
+        metrics = compare(np.zeros((8, 1)), np.zeros((8, 1)), ["out"])
+        row = dict(error=metrics, wall_s=.3)
+        self.assertFalse(eligible(self.c, row))
+        metrics["coverage"] = dict(start=0., stop=self.c["stop"], substeps=1)
+        self.assertTrue(eligible(self.c, row))
+        self.assertFalse(eligible(dict(self.c, nodes=["out", "missing"]), row))
+        self.assertFalse(eligible(self.c, dict(row, substeps=2)))
+        metrics["coverage"]["start"] = self.c["stop"] / 2
+        self.assertFalse(eligible(self.c, row))
+        metrics["coverage"]["start"] = 0.
+        for invalid in [dict(delegated=True), dict(wall_s=float("nan")), dict(wall_s=0)]:
+            self.assertFalse(eligible(self.c, dict(row, **invalid)))
+        self.assertEqual(choose({}), "ngspice")
+        self.assertEqual(choose({"sparse": [.2, .2, 20], "native": [.4, .4, .4]}), "sparse")
+        self.assertEqual(choose({"original": [.2], "native": [.2]}), "native")
+        self.assertEqual(measure(row, lambda: row, lambda r: True, lambda: False), [.3] * 3)
+        with self.assertRaises(ValueError):
+            measure(row, lambda: row, lambda r: False, lambda: False)
+        with self.assertRaises(InterruptedError):
+            measure(row, lambda: row, lambda r: True, lambda: True)
+
+    def test_auto_never_requests_provider(self):
+        from flow import process
+
+        self.c["noise"] = True
+        write(self.d / "case.json", self.c)
+        write(self.d / "ng.json", dict(samples=20, solve_s=1))
+        write(self.d / "ng.time.json", dict(seconds=.2))
+        np.savez(self.d / "ng.npz", t=np.arange(1,21)*1e-6, y=np.zeros((20,1)))
+        with (patch("flow.executable", return_value="unused"), patch("flow.expand"),
+              patch("flow.reference"), patch("flow.strict_reference") as fine,
+              patch("flow.native") as native, patch("flow.evaluate") as ask):
+            r = process(self.d, "auto", "local", "", notify=lambda _: None)
+            self.assertEqual(r["status"], "stochastic")
+            self.assertEqual(read(self.d / "model.ucmodel")["route"], "ng")
+            self.assertFalse(list(self.d.glob("*.ucuda.json")))
+            self.assertNotIn("native_error", read(self.d / "base.json"))
+            fine.assert_not_called()
+            native.assert_not_called()
+            ask.assert_not_called()
+
+    def test_auto_refuses_incomplete_native_check(self):
+        from automatic import local_check
+
+        write(self.d / "base.json", dict(fine=False))
+        r = local_check(self.d, None)
+        self.assertEqual(r["selection"]["chosen"], "ngspice")
+        self.assertEqual(r["status"], "single reference")
+        self.assertFalse((self.d / "answer-1.json").exists())
+
+    def test_native_step_preserves_original_if_not_accepted(self):
+        from automatic import refine_native
+
+        bad = compare(np.ones((8, 1)), np.zeros((8, 1)), ["out"])
+        base = dict(native=dict(variables=2, wall_s=.01, error=bad))
+        for name in ("ng.json", "fine.json", "ng.npz", "fine.npz", "ng.time.json"):
+            (self.d / name).touch()
+        (self.d / "native.bin").write_bytes(b"original")
+        with patch("automatic.command", side_effect=RuntimeError("solver failed")):
+            result = refine_native(self.d, None, self.c, base, lambda _: None, lambda: False)
+        self.assertIn("solver failed", result["native_trials"][0]["reason"])
+        self.assertEqual((self.d / "native.bin").read_bytes(), b"original")
+        self.assertEqual(read(self.d / "case.json"), self.c)
+
+    def test_verified_finer_native_step_is_saved_and_reported(self):
+        from automatic import local_check
+        from flow import finalize, run_local
+
+        c = dict(self.c, verify_native=True)
+        write(self.d / "case.json", c)
+        y = np.zeros((20, 1))
+        bad = compare(y + 1, y, c["nodes"])
+        good = compare(y, y, c["nodes"])
+        good["coverage"] = dict(start=0, stop=c["stop"], substeps=2)
+        native = dict(variables=2, wall_s=.01, error=bad, delegated=False)
+        ng = dict(samples=20, solve_s=.2)
+        write(self.d / "base.json", dict(fine=True, ng=ng, native=native))
+        for tag in ("ng", "fine"):
+            np.savez(self.d / (tag + ".npz"), t=np.arange(1, 21)*c["h"], y=y)
+            write(self.d / (tag + ".json"), ng)
+        write(self.d / "ng.time.json", dict(seconds=.2))
+        self.dae()
+
+        def solve(tmp, mode, args):
+            for name in ("native.bin", "native.log", "native.json", "native.time.json"):
+                (tmp / name).touch()
+            (tmp / "native-system.json").write_bytes((self.d / "native-system.json").read_bytes())
+
+        fine = dict(fine=True, ng=ng, native=dict(native, error=good, substeps=2))
+        with (patch("automatic.command", side_effect=solve),
+              patch("automatic.benchmark_native", return_value=fine),
+              patch("automatic.system", side_effect=ValueError("not reducible"))):
+            result = local_check(self.d, "worker", notify=lambda _: None)
+        self.assertEqual(result["selection"]["chosen"], "native")
+        target = finalize(self.d)
+        self.assertEqual(float(read(target)["step_h"]), c["h"] / 2)
+        model = self.d / "model.ucmodel"
+        self.assertEqual(read(model)["case"]["native_substeps"], 2)
+        (self.d / "signals.html").touch()
+        self.assertEqual(render(self.root)["checked_ucuda"], 1)
+        self.assertIn('data-status="verified"', (self.root / "Report.html").read_text(encoding="utf8"))
+        with patch("flow.reference", side_effect=lambda d, _: (d / "expanded.cir").write_bytes(b"changed")):
+            with self.assertRaisesRegex(ValueError, "изменилась"):
+                run_local(model, self.root / "changed", lambda _: None)
+
+    def test_local_switch_and_sparse_order(self):
+        from reduction import sparse_order
+
+        self.assertEqual(sparse_order({"equations": "x+x+xx+y"}, ["x", "xx", "y"]), ["xx", "y", "x"])
+        value = walk(parse("copysign(2, x)"), {"x": np.array([-3., 1.])}, False)
+        np.testing.assert_equal(value, [-2., 2.])
+        for expr in ("copysign(1)", "copysign(1,2,3)"):
+            with self.assertRaises(ValueError):
+                walk(parse(expr), {})
+
     @patch("providers.ollama")
     def test_elimination_and_replay(self, request):
         raw = self.dae()
@@ -705,6 +1070,21 @@ class Access(CircuitFixture):
             models("ollama", token)
         self.assertNotIn(token, str(err.exception))
 
+    def test_auto_cli_missing_result_and_offline_replay(self):
+        from flow import main
+
+        args = ["flow.py", str(self.src), "--out", str(self.root / "out")]
+        with patch("flow.setup_env"), patch("flow.process") as run, patch("report.render") as render_report:
+            with patch("sys.argv", args), self.assertRaises(SystemExit) as stopped:
+                main()
+            self.assertEqual(stopped.exception.code, 1)
+            self.assertEqual(run.call_args.args[1], "auto")
+            render_report.assert_called_once()
+            with patch("sys.argv", args + ["--replay", str(self.d)]):
+                main()
+            self.assertEqual(run.call_args.args[1], "codex")
+            self.assertEqual(run.call_args.args[-1], self.d)
+
     def test_ollama_cli_optional_prompt(self):
         from flow import main
 
@@ -805,14 +1185,28 @@ class Access(CircuitFixture):
         root.withdraw()
         self.addCleanup(root.destroy)
         p = Panel(root)
+        from panel import verify_open
+        self.assertEqual(AUTH[p.v["auth"].get()], "auto")
+        p.v["path"].set(str(self.src))
+        p.v["token"].set("must-not-leak")
+        with patch.object(p, "start") as start:
+            verify_open(p)
+            start.assert_called_once_with(False)
+            self.assertEqual(p.v["token"].get(), "")
+            p.v["path"].set(str(self.root / "suite.json"))
+            verify_open(p)
+            self.assertEqual(start.call_count, 1)
         for label, provider in AUTH.items():
             p.v["token"].set("example-token")
             p.v["auth"].set(label)
             p.switch()
             self.assertEqual(p.v["token"].get(), "")
             self.assertTrue(p.token.cget("show"))
-            self.assertEqual(p.token.instate(["disabled"]), provider in ("codex", "claude", "reduce"))
-            self.assertEqual(p.model.instate(["disabled"]), provider == "reduce")
+            self.assertEqual(p.token.instate(["disabled"]), provider in ("codex", "hybrid", "claude", "reduce", "auto"))
+            if provider == "hybrid":
+                self.assertEqual(p.v["model"].get(), SOL)
+                self.assertIn("неудаче", p.hint.cget("text"))
+            self.assertEqual(p.model.instate(["disabled"]), provider in ("auto", "reduce"))
             if provider.startswith("ollama"):
                 expected = "qwen3:8b" if provider == "ollama" else "qwen3:4b-instruct"
                 self.assertEqual(p.v["model"].get(), expected)

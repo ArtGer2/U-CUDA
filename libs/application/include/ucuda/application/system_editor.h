@@ -297,6 +297,7 @@ public:
         double      circuit_poll_t = 0.0;   // ImGui::GetTime() последней проверки
         bool        circuit_watch = true;   // перечитывать при сохранении файла
         bool        circuit_import_now = false;
+        bool        verify_on_open = true; // Explicit opens only. Watch must not spawn background jobs.
     };
     DaeEditorState dae_editor;
 

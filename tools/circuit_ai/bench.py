@@ -28,15 +28,25 @@ def repeat(src, worker, run):
             reference(d, "bias")
         i = r["attempt"]
         a = read(src / f"answer-{i}.json")
-        text = (src / f"prompt-{i}.txt").read_text(encoding="utf8")
+        auto = bool(r.get("selection")) and a["provider"] == "reduce"
         if a["provider"] in REDUCERS:
             reference(d, "ng")
             command(d, "native", [worker, "native"])
-        expected = prompt(d, provider=a["provider"])
-        if not (text == expected or text.startswith(expected + "\nPrevious rejected answer and diagnostic.")):
-            raise ValueError("Expansion changed")
-        if fingerprint(text, a["provider"], a["model"], d) != a["fingerprint"]:
-            raise ValueError("Prompt mismatch")
+        if auto:
+            from reduction import eliminate, sparse_order, system
+
+            s, order = system(d)
+            if a["model"] == "sparse":
+                order = sparse_order(s, order)
+            if eliminate(d, order)[0] != a["answer"]:
+                raise ValueError("Local reduction changed")
+        else:
+            text = (src / f"prompt-{i}.txt").read_text(encoding="utf8")
+            expected = prompt(d, provider=a["provider"])
+            if not (text == expected or text.startswith(expected + "\nPrevious rejected answer and diagnostic.")):
+                raise ValueError("Expansion changed")
+            if fingerprint(text, a["provider"], a["model"], d) != a["fingerprint"]:
+                raise ValueError("Prompt mismatch")
         if a["provider"] not in REDUCERS:
             reference(d, "ng")
             command(d, "native", [worker, "native"])
@@ -72,6 +82,7 @@ def run(src, count, out):
         n
         for n in members
         if (src / n / "result.json").is_file() and read(src / n / "result.json")["status"] == "verified"
+        and read(src / n / "result.json").get("engine") != "events"
     ]
     rows = []
     failed = []

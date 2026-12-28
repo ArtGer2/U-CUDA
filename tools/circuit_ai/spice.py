@@ -22,7 +22,7 @@ class Vec(C.Structure):
     ]
 
 
-def refine_tran(net):
+def refine_tran(net, divisor=5):
     """Reduce only TMAX. PULSE and EXP can inherit their time constants from TSTEP."""
 
     def tighter(m):
@@ -33,7 +33,7 @@ def refine_tran(net):
             raise ValueError("Invalid .tran parameters")
         step = number(fields[0])
         maximum = number(fields[3]) if len(fields) == 4 else step
-        limit = min(step, maximum or step) / 5
+        limit = min(step, maximum or step) / divisor
         if not np.isfinite(limit) or limit <= 0:
             raise ValueError("Invalid .tran maximum step")
         start = fields[2] if len(fields) >= 3 else "0"
@@ -92,9 +92,11 @@ def run(folder, stage):
         if C.windll.kernel32.GetShortPathNameW(cm, short, len(short)):
             cm = short.value.replace("\\", "/")
         send("codemodel " + cm)
-    if cfg["ps"]:
-        send("set ngbehavior=ps")
     net = (folder / "input.cir").read_text(encoding="utf8")
+    if cfg["ps"]:
+        # ps translates libraries, psa also translates inline PSpice models.
+        inline = re.search(r"(?im)^\s*\.model\s+\S+\s+vswitch\b", net)
+        send("set ngbehavior=psa" if inline else "set ngbehavior=ps")
     if stage == "bias":
         # A separate DC run may supply initial guesses. Never send a transient trace.
         net = re.sub(r"(?im)^\s*\.save[ \t]+.*$", ".save all", net)
@@ -103,7 +105,12 @@ def run(folder, stage):
         stage = "fine"
     if stage == "fine":
         if cfg["h"]:
-            net = refine_tran(net)
+            # ngspice detects a hysteretic switch on its internal grid. Resolve
+            # the dead-band crossing before testing an analytic event time.
+            hysteresis = cfg.get("verify_native") and cfg["count"] <= 10000 and re.search(
+                r"(?im)^\.model\s+\S+\s+sw\s*\([^)]*\bvh\s*=\s*[+]?(?:[1-9]|0*\.0*[1-9])", net
+            )
+            net = refine_tran(net, 100 if hysteresis else 5)
         net = re.sub(
             r"(?im)^\.end\s*$", ".options reltol=1e-7 vntol=1e-10 abstol=1e-14 chgtol=1e-18\n.end", net
         )
@@ -142,10 +149,20 @@ def run(folder, stage):
     if stage == "expand":
         send("listing expand")
         listing = re.findall(r"(?m)^stdout\s+\d+\s+:\s*(.+)$", "\n".join(msgs))
-        if not listing:
+        if not any(line.strip().lower() != ".end" for line in listing):
             raise ValueError("empty listing")
         (folder / "expanded.cir").write_text("\n".join(listing) + "\n", encoding="utf8")
         return
+    breakpoints = 0
+    if stage == "fine" and cfg["h"] and (folder / "expanded.cir").is_file() and hasattr(ng, "ngSpice_SetBkpt"):
+        from events import adc_breakpoints
+
+        deck = (folder / "expanded.cir").read_text(encoding="utf8")
+        ng.ngSpice_SetBkpt.argtypes = [C.c_double]
+        ng.ngSpice_SetBkpt.restype = C.c_bool
+        for when in adc_breakpoints(deck, cfg):
+            if ng.ngSpice_SetBkpt(when):
+                breakpoints += 1
     try:
         send("run")
         elapsed = time.perf_counter() - start
@@ -185,7 +202,8 @@ def run(folder, stage):
         np.savez(folder / (stage + ".npz"), t=grid, y=y, **raw)
         write(
             folder / (stage + ".json"),
-            {"solve_s": elapsed, "raw": len(t), "samples": len(grid), "last": float(t[-1])},
+            {"solve_s": elapsed, "raw": len(t), "samples": len(grid), "last": float(t[-1]),
+             "adc_breakpoints": breakpoints},
         )
     finally:
         print("\n".join(msgs[-8:])[-1200:])

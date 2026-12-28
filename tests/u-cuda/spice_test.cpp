@@ -1071,10 +1071,10 @@ static void circuit_regressions() {
 }
 
 // Exercise native DC + consistency in the same order as the circuit editor.
-static Imported operating_point(const std::string& net) {
+static Imported operating_point(const std::string& net, const SpiceImportOptions& opts = {}) {
     Imported m;
     std::string err;
-    if (!spice_import(net, {}, m.r, &err)) throw std::runtime_error(err);
+    if (!spice_import(net, opts, m.r, &err)) throw std::runtime_error(err);
     const auto d = parse_dae(m.r.plain_text, m.r.vars_text, m.r.alg_text, m.r.params_text);
     m.sys = d.as_codegen_system();
     m.a = { 0.5 };
@@ -1134,6 +1134,47 @@ static void physical_circuits() {
 }
 
 static void review_circuits() {
+    // A diode multiplier represents complete parallel instances, including Rs.
+    const std::string bias = "parallel diodes\nI1 0 out 1m\nC1 out 0 1n\n.model d D(is=2e-14 n=1.1 rs=2)\n";
+    const auto one = operating_point(bias + "D1 out 0 d area=2 m=3\n");
+    const auto three = operating_point(bias + "D1 out 0 d 2\nD2 out 0 d area=2\nD3 out 0 d area=2\n");
+    ut::approx(one.X[one.idx("v_out")], three.X[three.idx("v_out")], 1e-9, "parallel diode area and m");
+    const auto gain = operating_point("gain\nV1 x 0 2\nA1 x out amp\n"
+                                      ".model amp gain(gain=2 in_offset=1 out_offset=-0.25)\nC1 out 0 1u\n");
+    ut::approx(gain.X[gain.idx("v_out")], 5.75, 1e-10, "XSPICE voltage gain incl offsets");
+    SpiceImportOptions opts;
+    opts.verify_transient = true;
+    const std::string load = "switched load\nV1 in 0 5\nR1 out 0 1k\n.tran 1u 20u\n"
+                             "S1 in out ctl 0 ss\n.model ss sw(ron=10 roff=1meg vt=2)\n";
+    for (const int v : {0, 5}) {
+        const auto sw = operating_point(load + "V2 ctl 0 " + std::to_string(v) + "\n", opts);
+        ut::approx(sw.X[sw.idx("v_out")], 5000./(1000. + (v ? 10. : 1.e6)), 1.e-9, "memoryless switch DC");
+    }
+    const auto mid = operating_point("smooth switch\nV1 in 0 5\nV2 ctl 0 2\nR1 out 0 1k\n.tran 1u 20u\n"
+                                     "S1 in out ctl 0 ss\n.model ss vswitch(ron=10 roff=100k voff=1 von=3)\n", opts);
+    ut::approx(mid.X[mid.idx("v_out")], 2.5, 1.e-7, "VSWITCH geometric midpoint");
+    const auto mos3 = operating_point("MOS3\nVg g 0 2\nV1 p 0 5\nR1 p d 1k\nM1 d g 0 0 m W=10u L=1u\n"
+                                      ".model m nmos(level=3 kp=100u vto=1 theta=0.25)\n.tran 1u 10u\n", opts);
+    ut::approx(mos3.X[mos3.idx("v_d")], 4.6, 1.e-6, "LEVEL 3 mobility correction");
+    const auto reverse = operating_point("reverse\nV1 in 0 6\nR1 in x 1k\nD1 0 x dz\n"
+                                         ".model dz d(bv=5 ibv=1m)\n.tran 1u 10u\n", opts);
+    ut::approx(reverse.X[reverse.idx("v_x")], 5., 1.e-5, "diode reverse knee");
+    SpiceImportResult loop;
+    std::string loop_error;
+    ut::require(spice_import("charge\nC1 x 0 1u ic=2\nC2 x 0 3u\nR1 x 0 1k\n.tran 1u 10u uic\n",
+                             opts, loop, &loop_error), "initial capacitor charges");
+    for (const auto* key : {"vc_c1", "vc_c2"})
+        ut::approx(parse_num(loop.init_conditions.at(key), 0.), .5, 1.e-9, "preserve total capacitor charge");
+    for (const auto* body : {"D1 out 0 d area=0", "D1 out 0 d m=-1", "D1 out 0 d m=0",
+                             "D2 out 0 dz\n.model dz d(bv=0 ibv=1m)",
+                             "M1 out x 0 0 m\n.model m nmos(level=3 vto=1 kp=100u vmax=2e5)",
+                             "S2 x out out 0 ss\n.model ss vswitch(von=1 voff=1)",
+                             "A1 out x a\n.model a gain(gain=1 limit=1)",
+                             "S1 x out out 0 s\n.model s sw(vt=1 vh=0.1)"}) {
+        SpiceImportResult rejected;
+        std::string why;
+        ut::require(!spice_import(bias + body + "\n", opts, rejected, &why), "invalid device accepted");
+    }
     auto cap = import("* index 2\nV1 x 0 PULSE(0 1 1u 2u 2u 5u 10u)\nC1 x 0 1u\n.tran 1n 20u UIC\n");
     ut::require(dae_structural_index(cap.sys) == 2, "PULSE across C must have index 2");
     ut::approx(run(cap, DaeScheme::Rodas4, 1e-8, 15e-6)[cap.idx("v_x")], 1., 1e-7, "index 2 pulse");

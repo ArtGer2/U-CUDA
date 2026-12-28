@@ -279,10 +279,14 @@ def benchmark_native(d):
             del grid, target, normal
         else:
             row["ng"]["error"] = compare(y, ref, c["nodes"])
+    if c.get("verify_native") and not (d / "native.time.json").exists():
+        write(d / "base.json", row)
+        return row
     try:
         x, meta = measurements(d, c, "native", t)
-        error = validation_error(d, c, "native", x, ref, fine and not meta["delegated"])
-        row["native"] = dict(meta, error=error, vs_ng=compare(x, y, c["nodes"]))
+        steps = c.get("native_substeps", 1)
+        error = validation_error(d, c, "native", x, ref, fine and not meta["delegated"], steps=steps)
+        row["native"] = dict(meta, error=error, substeps=steps, vs_ng=compare(x, y, c["nodes"]))
     except Exception as e:  # noqa: BLE001 - record failure and continue the independent run
         row["native_error"] = str(e)[:350]
     write(d / "base.json", row)
@@ -339,6 +343,7 @@ def refinement_score(error):
             x["rmse_V"] / (0.0001 + 0.01 * x["ref_peak_V"]),
             x["first5_V"] / (0.00002 + 0.001 * x["ref_peak_V"]),
             x["max_V"] / (0.001 + 0.05 * x["ref_peak_V"]),
+            x["rms_delta_V"] / (0.01 + 0.1 * x["ref_peak_V"]),
         )
         for m in [error, *error.get("uniform", [])]
         for x in m["channels"]
@@ -358,7 +363,11 @@ def refined_trial(d, engine, a, cancel):
     ):
         return first
     score = refinement_score(first["error"])
-    if score > 32:
+    # A pulse entirely between output samples can have a very large peak
+    # error at the first step size. Still test finer steps for small systems.
+    pulse = (c.get("verify_native") and c["count"] * first["variables"] <= 300000
+             and re.search(r"(?i)\bpulse\s*\(", (d / "input.cir").read_text(encoding="utf8")))
+    if score > 32 and not pulse:
         return first
     history = []
     best = first
@@ -396,9 +405,9 @@ def refined_trial(d, engine, a, cancel):
                 ):
                     (tmp / name).replace(d / name)
                 best = row
-            if row["status"] == "verified" or value >= 0.95 * score:
+            if row["status"] == "verified" or (value >= 0.95 * score and not pulse):
                 break
-            score = value
+            score = min(score, value)
     if history:
         best = dict(best)
         best["initial_grid"] = {k: first[k] for k in ("status", "error", "wall_s")}

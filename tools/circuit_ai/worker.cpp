@@ -42,9 +42,10 @@ void save(const string& label, const json& meta) {
 #include "device.hpp"
 #endif
 int main(int argc, char** argv) try {
-    check(argc == 2, "worker native|candidate|native_gpu|candidate_gpu");
+    check(argc == 2, "worker derive|native|candidate|native_gpu|candidate_gpu");
     const string label = argv[1];
-    const bool native = label == "native" || label == "native_gpu";
+    const bool derive = label == "derive";
+    const bool native = derive || label == "native" || label == "native_gpu";
     const bool gpu = label == "native_gpu" || label == "candidate_gpu";
     check(native || label == "candidate" || label == "candidate_gpu", "bad mode");
     const auto c = json::parse(read_file("case.json"));
@@ -58,7 +59,23 @@ int main(int argc, char** argv) try {
     if (native) {
         SpiceImportOptions opt;
         opt.base_dir = c.at("base").get<string>();
-        check(spice_import_for_phase(read_file("input.cir"), opt, c.at("source"), r, &err), err);
+        const auto input = read_file("input.cir");
+        if (derive || c.value("verify_native", false)) {
+            // This branch is a candidate only. Never benchmark a delegated
+            // ngspice trajectory as native, or solve it a second time here.
+            opt.verify_transient = count > 0;
+            if (!spice_import(input, opt, r, &err)) {
+                if (!filesystem::is_regular_file("expanded.cir"))
+                    throw runtime_error(err);
+                const auto original = err;
+                r = SpiceImportResult{};
+                if (!spice_import(read_file("expanded.cir"), opt, r, &err))
+                    throw runtime_error(original + " / expanded: " + err);
+                r.notes.push_back("Derived from expanded ngspice cards");
+            }
+        } else {
+            check(spice_import_for_phase(input, opt, c.at("source"), r, &err), err);
+        }
     } else {
         candidate = json::parse(read_file("system.json"));
         r.plain_text = candidate.at("equations").get<string>();
@@ -73,6 +90,16 @@ int main(int argc, char** argv) try {
         r.uic = true;
     }
     json meta = {{"mode", label}, {"engine", gpu ? "U-CUDA CUDA" : "U-CUDA CPU"}, {"nodes", r.node_vars}};
+    if (native) {
+        meta["notes"] = r.notes;
+        const int steps = c.value("native_substeps", 1);
+        check(steps == 1 || ((steps == 2 || steps == 4 || steps == 8) &&
+              c.value("verify_native", false) && count > 0 && int64_t(count)*steps <= 3000000),
+              "invalid native substeps");
+        meta["substeps"] = steps;
+        count *= steps;
+        h /= steps;
+    }
     if (!native)
         meta["substeps"] = candidate.value("substeps", 1);
     if (r.ngspice) {
@@ -110,7 +137,7 @@ int main(int argc, char** argv) try {
         x.push_back(native ? parse_num(r.init_conditions[v], 0.)
                            : candidate.at("initial").at(v).get<double>());
     const int n = int(x.size()), m = int(a.size());
-    check(n > 0 && n <= 512 && int64_t(count) * n <= 64000000, "system too large");
+    check(n > 0 && n <= 512, "system too large");
     meta["vars"] = sys.vars;
     meta["nx"] = sys.dae_nx;
     meta["rhs"] = sys.rhs;
@@ -133,6 +160,11 @@ int main(int argc, char** argv) try {
                                {"alg", r.alg_text}, {"parameters", r.params_text},
                                {"values", r.param_values}, {"initial", initial}, {"nodes", r.node_vars}});
     }
+    if (derive) {
+        meta["total_s"] = now_s() - started;
+        save(label, meta);
+        return 0;
+    }
     if (!count) {
         check(native && !gpu, "AC handled separately");
         for (auto& eq : sys.rhs)
@@ -150,6 +182,7 @@ int main(int argc, char** argv) try {
         save(label, meta);
         return 0;
     }
+    check(int64_t(count) * n <= 64000000, "system too large");
     const bool radau = c.value("scheme", "Rodas4") == "Radau5";
     meta["scheme"] = radau ? "Radau5" : "Rodas4";
     auto body = codegen_dae_scheme(sys, radau ? DaeScheme::Radau5 : DaeScheme::Rodas4);

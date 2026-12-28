@@ -9,8 +9,8 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 try:
-    from cases import copy_case, inventory, prepare, write
-    from flow import defaults, executable, expand, process, result_dir, run_local, setup_env
+    from cases import copy_case, inventory, prepare, read, write
+    from flow import ROUTES, defaults, executable, expand, process, result_dir, run_local, setup_env
     from jobs import native
     from providers import OLLAMA_DAE_MODEL, OLLAMA_MODEL, OLLAMA_PROVIDERS, REDUCERS, SOL, models, prompt
     from report import render
@@ -19,6 +19,8 @@ except ImportError as ex:
         messagebox.showerror("Circuit AI", "Установите Python с NumPy.\n" + str(ex))
     raise
 AUTH = {
+    "Автопроверка · без ИИ": "auto",
+    "Сначала алгоритмы · затем ChatGPT": "hybrid",
     "ChatGPT · Codex": "codex",
     "Сокращение ДАУ · без ИИ": "reduce",
     "Ollama · сокращение ДАУ": "ollama-dae",
@@ -28,6 +30,8 @@ AUTH = {
     "Claude Code · CLI": "claude",
 }
 PRESET = {
+    "auto": ["U-CUDA / ngspice"],
+    "hybrid": [SOL],
     "codex": [SOL],
     "ollama": [OLLAMA_MODEL],
     "ollama-dae": [OLLAMA_DAE_MODEL],
@@ -165,12 +169,18 @@ class Panel:
         k = AUTH[self.v["auth"].get()]
         self.v["token"].set("")
         self.model["values"] = PRESET[k]
-        self.model.configure(state="disabled" if k == "reduce" else "normal")
+        self.model.configure(state="disabled" if k in ("auto", "reduce") else "normal")
         self.v["model"].set((PRESET[k] or [""])[0])
         api = k in ("openai", "anthropic")
         can_auth = api or k in OLLAMA_PROVIDERS
         self.token.configure(state="normal" if can_auth else "disabled")
         self.refresh.configure(state="normal" if can_auth and not self.running else "disabled")
+        if k == "auto":
+            self.hint["text"] = "Локально · проверка ДАУ, сокращение, замер времени и выбор решателя."
+            return
+        if k == "hybrid":
+            self.hint["text"] = "Codex по подписке только при неудаче локальной проверки. Резервный расчёт в ngspice."
+            return
         if k == "reduce":
             self.hint["text"] = "Локальные подстановки в исходном порядке. Запросов к модели нет."
             return
@@ -252,12 +262,17 @@ class Panel:
             )
         provider = AUTH[v["auth"]]
         cache = Path(v["cache"]).resolve() if v["cache"] else None
+        if provider == "auto" and cache:
+            return self.warn("Очистите кэш ответов ИИ для локальной автопроверки.")
+        if provider == "auto" and preview:
+            self.send("В режиме автопроверки запрос не формируется. Схема остаётся на компьютере.")
+            return
         api = provider in ("openai", "anthropic")
         if not preview and not v["model"]:
             return self.warn("Укажите модель.")
         if not preview and not cache and api and not v["token"]:
             return self.warn("Введите ключ выбранного провайдера.")
-        if not preview and not cache and provider != "reduce":
+        if not preview and not cache and provider not in ("auto", "reduce"):
             count = 2 if self.retry.get() else 1
             if provider in OLLAMA_PROVIDERS:
                 details = "Запросы к Ollama на 127.0.0.1:11434 " + (
@@ -267,6 +282,8 @@ class Panel:
                 details = "Возможна отдельная оплата API."
             else:
                 details = "Используется авторизация CLI."
+            if provider == "hybrid":
+                details += " Отправка только при неудаче локальной проверки и наличии уточнённого расчёта."
             payload = (
                 "уравнения ДАУ, имена переменных и диагностику"
                 if provider == "ollama-dae"
@@ -310,7 +327,7 @@ class Panel:
                         expand(d, notify=self.send)
                         if provider in REDUCERS:
                             native(d, executable())
-                        text = prompt(d, provider=provider)
+                        text = prompt(d, provider="codex" if provider == "hybrid" else provider)
                         (d / "preview.txt").write_text(text, encoding="utf8")
                         self.send(text)
                         continue
@@ -330,11 +347,25 @@ class Panel:
                     )
                     from report import STATUS
 
-                    self.send(STATUS.get(result["status"], result["status"]))
-                    good += result["status"] == "verified"
+                    if provider in ("auto", "hybrid"):
+                        saved = d / "model.ucmodel"
+                        route = read(saved)["route"] if saved.is_file() else ""
+                        if route in ("native", "optimized", "events"):
+                            self.send("Все выходы прошли проверку. " + ROUTES[route])
+                            good += 1
+                        elif route:
+                            self.send("Используйте model.ucmodel для расчёта через ngspice. ДАУ не подтверждена.")
+                            if (d / "statistical.ucmodel").is_file():
+                                self.send("Для анализа распределений и спектра доступна statistical.ucmodel. "
+                                          "Значения в отдельные моменты времени расходятся с ngspice.")
+                        else:
+                            self.send("Расчёт недоступен. " + STATUS.get(result["status"], result["status"]))
+                    else:
+                        self.send(STATUS.get(result["status"], result["status"]))
+                        good += result["status"] == "verified"
                     if any(d.glob("*.ucuda.json")):
                         self.send(
-                            "Откройте «Папка», затем каталог схемы. В U-CUDA выберите Import AI copy… и файл *.ucuda.json."
+                            "Откройте «Папка», затем каталог схемы. В U-CUDA выберите Import checked copy… и файл *.ucuda.json."
                         )
                 except InterruptedError:
                     raise
@@ -426,8 +457,20 @@ class Panel:
         self.root.after(100, self.poll)
 
 
+def verify_open(panel):
+    source = Path(panel.v["path"].get())
+    if source.suffix.lower() not in (".kicad_sch", ".cir", ".net", ".sp", ".spice"):
+        panel.send("Для автоматической проверки выберите схему KiCad или SPICE.")
+        return
+    panel.v["auth"].set(next(k for k, v in AUTH.items() if v == "auto"))
+    panel.switch()
+    panel.start(False)
+
+
 if __name__ == "__main__":
     setup_env()
     root = tk.Tk()
     panel = Panel(root, sys.argv[1] if len(sys.argv) > 1 else "")
+    if sys.argv[2:] == ["--verify-open"]:
+        root.after_idle(lambda: verify_open(panel))
     root.mainloop()

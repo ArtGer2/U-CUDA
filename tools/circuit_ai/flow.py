@@ -3,6 +3,7 @@
 import argparse
 import datetime
 import getpass
+import hashlib
 import os
 import re
 import shutil
@@ -78,7 +79,7 @@ def export(d, native_copy=False):
         "alg_text": system["alg"],
         "params_text": system.get("parameters", ""),
         "param_values": system.get("values", {}),
-        "step_h": str(c["h"] if native_copy else c["h"] / r.get("substeps", 1)),
+        "step_h": str(c["h"] / checked.get("substeps", 1)),
         "circuit_t_stop": str(c["stop"]),
         "init_conditions": {k: str(v) for k, v in system["initial"].items()},
         "note": "Circuit AI / "
@@ -94,6 +95,8 @@ def export(d, native_copy=False):
 
 
 ROUTES = {
+    "statistical": "только статистика U-CUDA · поточечная точность не подтверждена",
+    "events": "событийный расчёт CPU",
     "optimized": "проверенные формулы",
     "native": "уравнения U-CUDA",
     "ng": "ngspice",
@@ -108,6 +111,8 @@ def finalize(d):
     r = read(d / "result.json")
     dest = d / "model.ucmodel"
     dest.unlink(missing_ok=True)
+    alternative = d / "statistical.ucmodel"
+    alternative.unlink(missing_ok=True)
     if c["negative"] or not (d / "base.json").exists():
         return None
     b = read(d / "base.json")
@@ -124,25 +129,29 @@ def finalize(d):
         raise ValueError("Incomplete model baseline")
     model = {"version": 1, "case": c, "samples": len(t)}
     copy = None
+    choice = r.get("selection", {}).get("chosen")
     if (
         not c["noise"]
+        and choice not in ("native", "ngspice", "none")
         and fine
         and r["status"] == "verified"
         and has_coverage(c, r.get("error", {}))
         and accepted(r["error"])
     ):
         model.update(
-            route="optimized",
-            answer=read(d / f"answer-{r['attempt']}.json")["answer"],
+            route="events" if choice == "events" else "optimized",
+            answer=read(d / "events.json") if choice == "events" else read(d / f"answer-{r['attempt']}.json")["answer"],
             substeps=r.get("substeps", 1),
         )
         if not c["h"]:
             model["frequencies"] = t.tolist()
         elif c["count"] * c["h"] < c["stop"] * (1 - 1e-13):
             model["include_stop"] = True
-        copy = export(d)
+        if choice != "events":
+            copy = export(d)
     elif (
         not c["noise"]
+        and choice in (None, "native")
         and fine
         and native_result
         and not native_result["delegated"]
@@ -150,6 +159,8 @@ def finalize(d):
         and accepted(native_result["error"])
     ):
         model.update(route="native")
+        if c.get("verify_native"):
+            model["expanded_sha256"] = hashlib.sha256((d / "expanded.cir").read_bytes()).hexdigest()
         if not c["h"]:
             model["frequencies"] = t.tolist()
         if c["h"] and (d / "native-system.json").is_file():
@@ -159,9 +170,28 @@ def finalize(d):
         if fine and not c["noise"]:
             route = "fine-gear" if (d / "fine-method.json").is_file() else "fine"
         model.update(route=route)
+        if route.startswith("fine") and read(d / "fine.json").get("adc_breakpoints"):
+            model["adc_breakpoints"] = True
         if c["h"]:
             model["grid"] = "adaptive"
     write(dest, model)
+    # Never substitute a statistical match for a verified time trace. The
+    # optional file has its own route, label and evidence, no editor export.
+    evidence = d / "statistics.json"
+    if (choice == "ngspice" and fine and not c["noise"] and c.get("verify_native") and c["h"]
+            and r["selection"].get("statistics") == "similar" and evidence.is_file()
+            and native_result and not native_result.get("delegated")
+            and has_coverage(c, native_result.get("error", {}))):
+        stats = read(evidence)
+        if (stats["status"] == "similar" and stats["source"] == "native" and stats["stop_s"] == c["stop"]
+                and stats["step_s"] == c["h"] and stats["samples"] + stats["start_index"] == len(t)
+                and stats["early"]["ok"] and stats["uncertainty"]["within"]
+                and not stats["local"]["failed"] and not stats["baseline"]["failed"]):
+            write(alternative, dict(
+                version=1, case=c, samples=len(t), route="statistical",
+                evidence_sha256=hashlib.sha256(evidence.read_bytes()).hexdigest(),
+                expanded_sha256=hashlib.sha256((d / "expanded.cir").read_bytes()).hexdigest(),
+            ))
     return copy
 
 
@@ -185,7 +215,18 @@ def run_local(path, d, notify=print):
     d.mkdir(exist_ok=True, parents=True)
     if any(d.iterdir()):
         raise ValueError("Use an empty output folder")
-    if route == "optimized":
+    if route == "events":
+        from events import solve
+
+        if not c["h"] or not count <= c["count"] <= 3000000:
+            raise ValueError("Invalid event grid")
+        t = np.arange(c["count"] - count + 1, c["count"] + 1) * c["h"]
+        if data.get("include_stop"):
+            t = np.r_[t[t >= c["start"] - c["h"] * 1e-7], c["stop"]]
+            count = len(t)
+        write(d / "case.json", c)
+        y = solve(data["answer"], c, t)
+    elif route == "optimized":
         if c["h"]:
             if not count <= c["count"] <= 3000000 or data["substeps"] not in (1, 2, 4, 8):
                 raise ValueError("Invalid grid")
@@ -204,7 +245,16 @@ def run_local(path, d, notify=print):
         if read(path.parent / "case.json") != c:
             raise ValueError("case.json changed, rebuild the model")
         copy_case(path.parent, d)
-        if route == "native":
+        if route in ("native", "statistical"):
+            if route == "statistical":
+                evidence = path.parent / "statistics.json"
+                if (not c.get("verify_native") or not evidence.is_file()
+                        or hashlib.sha256(evidence.read_bytes()).hexdigest() != data.get("evidence_sha256")):
+                    raise ValueError("Нет исходной статистической проверки. Повторите расчёт.")
+            if c.get("verify_native"):
+                reference(d, "expand")
+                if hashlib.sha256((d / "expanded.cir").read_bytes()).hexdigest() != data.get("expanded_sha256"):
+                    raise ValueError("Исходная схема или библиотека изменилась. Повторите проверку.")
             command(d, "native", [executable(), "native"])
             t = (
                 np.arange(c["count"] - count + 1, c["count"] + 1) * c["h"]
@@ -215,6 +265,8 @@ def run_local(path, d, notify=print):
             if meta["delegated"]:
                 raise ValueError("Native solver unavailable")
         else:
+            if data.get("adc_breakpoints"):
+                reference(d, "expand")
             reference(d, route)
             tag = "ng" if route == "ng" else "fine"
             if c["h"] and data.get("grid") == "adaptive":
@@ -271,24 +323,56 @@ def process(
         notify(text)
 
     worker = executable()
+    automatic = provider in ("auto", "hybrid")
+    c = read(d / "case.json")
+    if provider == "auto" and cache:
+        raise ValueError("Для автоматического режима не требуется кэш ответов ИИ.")
+    # A previous verification may have selected a finer native step. Start
+    # every new comparison on the original grid, including provider runs.
+    if automatic or c.get("verify_native"):
+        c.pop("verify_native", None)
+        c.pop("native_substeps", None)
+        if automatic:
+            c["verify_native"] = True
+        write(d / "case.json", c)
     stage("Раскрытие схемы в ngspice")
-    expand(d, cache, notify)
+    try:
+        expand(d, cache, notify)
+    except RuntimeError as err:
+        if not automatic:
+            raise
+        notify("Не удалось раскрыть подсхемы. Запуск исходного списка цепей. " + str(err)[:160])
     stage("Расчёт ngspice")
     try:
         reference(d, "ng")
     except RuntimeError as err:
         notify(str(err))
-    if (d / "ng.json").exists():
+    deterministic = not automatic or not (c["noise"] or c["negative"])
+    can_verify = deterministic and (not automatic or (d / "expanded.cir").is_file())
+    derived = True
+    if automatic and can_verify and (d / "ng.json").exists():
+        stage("Построение ДАУ без подмены решателя")
+        try:
+            command(d, "derive", [worker, "derive"])
+        except RuntimeError as err:
+            from events import applicable
+            from automatic import unforced
+
+            derived = False
+            can_verify = provider == "hybrid" or applicable(d, c) or unforced(d, c)
+            notify("Исходная ДАУ недоступна. " + str(err)[:250])
+    if (d / "ng.json").exists() and can_verify:
         stage("Уточнённый расчёт ngspice")
         try:
             strict_reference(d, notify)
         except RuntimeError:
             notify("Уточнённый расчёт не сошёлся. Автоэкспорт отключён.")
-    stage("Исходные уравнения U-CUDA")
-    try:
-        native(d, worker)
-    except RuntimeError as e:
-        notify(str(e))
+    if not automatic or (derived and can_verify and (d / "fine.json").is_file()):
+        stage("Исходные уравнения U-CUDA")
+        try:
+            native(d, worker)
+        except RuntimeError as e:
+            notify(str(e))
     if (d / "ng.json").exists():
         try:
             recover(d, worker)
@@ -297,8 +381,9 @@ def process(
             benchmark_native(d)
     if provider == "reduce":
         attempts = 1
-    stage("Проверка сохранённой модели" if cache else "Вывод уравнений и проверка модели")
-    if cache:
+    stage("Локальная проверка" if automatic else "Проверка сохранённой модели" if cache
+          else "Вывод уравнений и проверка модели")
+    if cache and not automatic:
         for i in range(1, attempts + 1):
             f = cache / f"answer-{i}.json"
             if f.is_file():
@@ -307,20 +392,30 @@ def process(
                 if prev.is_file():
                     shutil.copyfile(prev, d / prev.name)
     try:
-        r = evaluate(d, worker, provider, model, key, attempts, replay=bool(cache), cancel=cancel)
+        if automatic:
+            from automatic import local_check
+
+            r = local_check(d, worker, stage, cancel)
+        else:
+            r = evaluate(d, worker, provider, model, key, attempts, replay=bool(cache), cancel=cancel)
     except InterruptedError:
         raise
     except Exception as err:
         if cache or not (d / "base.json").exists():
             raise
         r = {"status": "failure", "reason": str(err)[:300]}
+        if automatic:
+            r["selection"] = {"chosen": "ngspice"}
         write(d / "result.json", r)
         notify(r["reason"])
+    if automatic:
+        from automatic import finish
+
+        r = finish(d, worker, r, stage, cancel, model if provider == "hybrid" else None, attempts, cache)
     if (
         use_gpu
-        and r.get("status") == "verified"
-        and r.get("engine") != "expression"
-        and r.get("variables")
+        and ((r.get("status") == "verified" and r.get("engine") != "expression" and r.get("variables"))
+             or r.get("selection", {}).get("chosen") == "native")
         and read(d / "case.json")["h"]
     ):
         for mode in ("candidate", "native"):
@@ -363,13 +458,17 @@ def main():
     parser.add_argument("--out", type=Path, default=defaults())
     parser.add_argument("--model")
     parser.add_argument(
-        "--provider", choices=["codex", "openai", "anthropic", "claude", "ollama", *REDUCERS], default="codex"
+        "--provider", choices=["auto", "hybrid", "codex", "openai", "anthropic", "claude", "ollama", *REDUCERS]
     )
     parser.add_argument("--gpu", action="store_true")
     parser.add_argument("--ask-token", action="store_true", help="Prompt for a local Ollama bearer token")
     parser.add_argument("--replay", type=Path, help="previous results, no model requests")
     parser.add_argument("--attempts", type=int, choices=[1, 2, 3], default=2)
     a = parser.parse_args()
+    if not a.provider:
+        a.provider = "codex" if a.replay else "auto"
+    if a.provider == "auto" and a.replay:
+        parser.error("--replay is for saved provider answers. Run --provider auto without --replay.")
     setup_env()
     if not a.source.exists():
         parser.error("Invalid input path")
@@ -382,6 +481,8 @@ def main():
         if a.provider in ("openai", "anthropic"):
             parser.error("Specify --model")
         a.model = {
+            "auto": "local",
+            "hybrid": SOL,
             "codex": SOL,
             "ollama": OLLAMA_MODEL,
             "ollama-dae": OLLAMA_DAE_MODEL,
@@ -419,7 +520,11 @@ def main():
             print(name, "failed", str(e)[:400])
     render(out)
     print(out / "Report.html")
-    if any((out / n / "failure.json").exists() for n in names):
+    if any(
+        (out / n / "failure.json").exists()
+        or (a.provider in ("auto", "hybrid") and not (out / n / "model.ucmodel").exists())
+        for n in names
+    ):
         raise SystemExit(1)
 
 
